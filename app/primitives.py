@@ -100,7 +100,8 @@ def _find_target(primitive, hwnd, selector, approved, snapshot=None):
     """Observe until the target shows up (menus and pages load late); return (snapshot, control or Outcome)."""
     deadline = time.monotonic() + FIND_SECONDS
     while True:
-        snapshot = snapshot or observe(hwnd, include_static=primitive.name == "read")
+        snapshot = snapshot or observe(hwnd, include_static=primitive.name == "read",
+                                       clickable=primitive.pattern is None and primitive.name != "read")
         checked = _check_preconditions(primitive, snapshot, selector, approved)
         missing = isinstance(checked, Outcome) and checked.evidence.startswith("target not found")
         if not missing or time.monotonic() >= deadline:

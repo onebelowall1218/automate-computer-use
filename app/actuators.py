@@ -60,12 +60,12 @@ class PointerActuator(Actuator):
     def _aim(self, context):
         """Glide to the control's centre and return the point; PointerError when it cannot be reached."""
         control = context.control
+        pointer.bring_to_front(context.hwnd)  # first: a minimized window has no on-screen rectangle
         rect = pointer.user32_window_rect(context.hwnd)
         point = motion.click_point(control.rectangle, rect, SCREEN)
         if point is None:
             raise PointerError("the control is not visible on screen")
         self.notify("cursor", x=point[0], y=point[1], label=control.name or control.automation_id or control.control_type)
-        pointer.bring_to_front(context.hwnd)
         self.overlay.move_to(*point)
         return point
 

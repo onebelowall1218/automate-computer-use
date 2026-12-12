@@ -7,11 +7,11 @@ import logging
 from pydantic import BaseModel
 import requests
 
-from app.decision_space import build_action_choices, launch_choices, system_choices, text_choices
+from app.decision_space import COMMON_APP_NAMES, OPEN_APP, build_action_choices, launch_choices, system_choices, text_choices
 from app.models.errors import ModelError
 from app.screen import capture_png, encode_for_model
 from app.observation import observe, snapshot_controls
-from app.windows import get_open_windows, public_window
+from app.windows import SHELL_CLASSES, get_open_windows, public_window
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +20,8 @@ SYSTEM_IDS = {choice["id"] for choice in system_choices()}
 GROUP_PREVIEW_LABELS = 10
 GROUP_LABEL_CHARS = 60
 ACTION_COUNTS_SHOWN = 4
+APP_SYSTEM = ("Reply with JSON {\"text\": ...}: the plain name of the Windows app the task needs, as a person would type it "
+              "into the Start menu search (for example Calculator, Notepad, Paint, Google Chrome). Empty string if unsure.")
 TEXT_SYSTEM = ("Reply with JSON {\"text\": ...}: exactly the text the instruction wants typed into the described field, "
                "nothing more. Use an empty string when the instruction gives no such text.")
 CONTROL_FIELDS = ("id", "name", "control_type", "class_name", "automation_id", "visible", "enabled", "rectangle", "supported_patterns")
@@ -91,10 +93,10 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
     if window:
         choice_id, confidence = f"window_{pinned_window_id}", None
     else:
-        launches = launch_choices(instruction)
+        launches = launch_choices()
         window, choice_id, confidence = _select_window(ask, instruction, windows, history, launches)
-        if any(c["id"] == choice_id for c in launches):
-            return Decision(choice_id=choice_id, confidence=confidence, windows=public_windows, choices=launches)
+        if choice_id == OPEN_APP:
+            return _open_app_decision(ask, run, text_llm, instruction, history, model.max_choices - 1, public_windows, launches, confidence)
     if choice_id == "system_human":
         return Decision("awaiting_human", choice_id, confidence, CLARIFICATION_MESSAGE, windows=public_windows)
     if window is None:
@@ -155,7 +157,19 @@ def _action_counts(kind, criteria):
     return dict(counts.most_common(ACTION_COUNTS_SHOWN))
 
 
+def _open_app_decision(ask, run, text_llm, instruction, history, limit, public_windows, launches, confidence):
+    """The model chose to open an app: pick its name from hints and the instruction (an LLM only if none fits)."""
+    field = {"label": "Name of the app to open"}
+    name = _select_text(ask, instruction, field, history, limit, app=True)
+    if name is None and text_llm:
+        name = _llm_text(run, text_llm, instruction, field, APP_SYSTEM)
+    if name is None:
+        return Decision("awaiting_human", OPEN_APP, confidence, "Which app should I open?", windows=public_windows)
+    return Decision(choice_id=OPEN_APP, confidence=confidence, text=name, windows=public_windows, choices=launches)
+
+
 def _select_window(ask, instruction, windows, history, launches):
+    windows = [w for w in windows if w["class_name"] not in SHELL_CLASSES]
     criteria = {f"window_{w['window_id']}": f"{w['title'] or 'Untitled window'} ({w['class_name'] or 'unknown class'}, {w['window_id']})"
                 for w in windows}
     criteria |= {c["id"]: c["label"] for c in launches}
@@ -165,30 +179,32 @@ def _select_window(ask, instruction, windows, history, launches):
         "visible_windows": [public_window(w) for w in windows],
         "previous_actions_and_observations": history,
         "selection_guidance": ("Choose the single window that best matches the instruction, using the screenshot and window titles. "
-                               "If the app or page the instruction needs is not open, choose the option that opens it. "
-                               "If no unique target can be identified, choose system_human. Never invent a window identifier."),
+                               "If the app the instruction needs is not open, choose open_app; never choose system_human just because an app is missing. "
+                               "Choose system_human only if several open windows match equally. Never invent a window identifier."),
     }
-    instructions = "Choose one window, an option that opens the missing app or page, or system_human if the target is ambiguous."
+    instructions = "Choose one window, open_app if the needed app is not open, or system_human if the target is ambiguous."
     choice, confidence = ask("window_selection", state, instructions, criteria)
     window = next((w for w in windows if f"window_{w['window_id']}" == choice), None)
     return window, choice, confidence
 
 
-def _select_text(ask, instruction, choice, history, limit):
-    """Pick the text to type from phrases of the instruction; None when the model asks a human."""
-    texts = text_choices(instruction, limit)
-    criteria = {key: f'Type "{text}"' for key, text in texts.items()} | {"system_human": "Ask the user what to type"}
-    state = {"instruction": instruction, "action": choice["label"], "previous_actions_and_observations": history,
-             "selection_guidance": "Choose exactly the text the instruction asks to type, nothing more. Choose system_human if it is not there."}
-    choice_id, _ = ask("text_selection", state, "Choose the text to type into the field.", criteria)
+def _select_text(ask, instruction, choice, history, limit, app=False):
+    """Pick the text to type (or the app to open) from phrases of the instruction; None when the model asks a human."""
+    texts = text_choices(instruction, limit, COMMON_APP_NAMES if app else ())
+    verb, kind = ("Open", "app_name_selection") if app else ("Type", "text_selection")
+    guidance = ("Choose the app the instruction needs, even if it is not named outright. Choose system_human if none fits."
+                if app else "Choose exactly the text the instruction asks to type, nothing more. Choose system_human if it is not there.")
+    criteria = {key: f'{verb} "{text}"' for key, text in texts.items()} | {"system_human": "Ask the user"}
+    state = {"instruction": instruction, "action": choice["label"], "previous_actions_and_observations": history, "selection_guidance": guidance}
+    choice_id, _ = ask(kind, state, f"Choose: {choice['label']}.", criteria)
     return texts.get(choice_id)
 
 
-def _llm_text(run, text_llm, instruction, choice):
+def _llm_text(run, text_llm, instruction, choice, system=TEXT_SYSTEM):
     """The rare case: no phrase of the instruction fits, so one small LLM call writes the text. None when it cannot."""
     try:
         with run.step("text") as step:
-            result = text_llm().ask_json(TypedText, TEXT_SYSTEM, f"Instruction: {instruction}\nField: {choice['label']}")
+            result = text_llm().ask_json(TypedText, system, f"Instruction: {instruction}\nField: {choice['label']}")
             step.model, step.input_tokens, step.output_tokens = result.model or None, result.prompt_tokens, result.output_tokens
             step.label = f'type "{result.value.text[:40]}"' if result.value.text else "no text found"
     except (ModelError, requests.RequestException, RuntimeError) as error:

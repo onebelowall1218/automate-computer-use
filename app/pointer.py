@@ -12,7 +12,8 @@ except (OSError, AttributeError):
 INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
 LEFT_DOWN, LEFT_UP, WHEEL = 0x0002, 0x0004, 0x0800
 KEY_UP, KEY_UNICODE = 0x0002, 0x0004
-VK_CONTROL, VK_RETURN, VK_A = 0x11, 0x0D, 0x41
+VK_CONTROL, VK_RETURN, VK_A, VK_LWIN, VK_ESCAPE = 0x11, 0x0D, 0x41, 0x5B, 0x1B
+SW_RESTORE = 9
 GA_ROOTOWNER = 3
 WHEEL_NOTCH = 120
 CLICK_PAUSE, KEY_PAUSE, FOCUS_PAUSE = 0.05, 0.02, 0.15
@@ -84,6 +85,9 @@ def user32_window_rect(hwnd):
 
 
 def bring_to_front(hwnd):
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(FOCUS_PAUSE)
     if user32.GetAncestor(user32.GetForegroundWindow(), GA_ROOTOWNER) != user32.GetAncestor(hwnd, GA_ROOTOWNER):
         user32.SetForegroundWindow(hwnd)
         time.sleep(FOCUS_PAUSE)
@@ -112,6 +116,14 @@ def type_text(text):
 
 def press_enter():
     _send(_key(VK_RETURN), _key(VK_RETURN, flags=KEY_UP))
+
+
+def press_escape():
+    _send(_key(VK_ESCAPE), _key(VK_ESCAPE, flags=KEY_UP))
+
+
+def press_windows_key():
+    _send(_key(VK_LWIN), _key(VK_LWIN, flags=KEY_UP))
 
 
 def wheel(x, y, hwnd, notches):

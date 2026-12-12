@@ -1,8 +1,6 @@
 import hashlib
 import re
 
-from app.apps import APPS
-
 # UI Automation pattern -> (choice action, label). "type" needs text, which a second decision picks from the instruction.
 ACTION_MAPPING = {
     "invoke": [("invoke", "Invoke control")],
@@ -19,8 +17,11 @@ CLICK_ACTION = ("click", "Click")
 SUBMIT_ACTION = ("submit", "Press Enter in")
 
 INPUT_ACTIONS = {"type"}
-URL_PATTERN = re.compile(r"\b(?:https?|file)://\S+", re.IGNORECASE)
 MAX_TEXT_WORDS = 8
+OPEN_APP = "open_app"
+# Search words the model may pick from when a task needs an app that is not open; hints, not launch commands.
+COMMON_APP_NAMES = ("Calculator", "Notepad", "Paint", "Microsoft Edge", "Google Chrome", "File Explorer", "Word", "Excel",
+                    "PowerPoint", "Settings", "Snipping Tool", "Clock", "Photos", "Calendar", "Mail", "Microsoft Store")
 
 SYSTEM_CHOICES = [
     {"id": "system_wait", "action": "wait", "label": "Wait and observe again"},
@@ -68,20 +69,18 @@ def build_action_choices(controls, window_id, window_title):
     return choices
 
 
-def launch_choices(instruction):
-    """Open an allow-listed app, or a URL named in the instruction, when the target window is not open."""
-    choices = [{"id": f"launch_{name}", "action": "launch", "app": name, "label": f"Open the {name.title()} app"} for name in APPS]
-    urls = dict.fromkeys(url.rstrip(".,;)\"'") for url in URL_PATTERN.findall(instruction))
-    choices += [{"id": f"open_url_{i}", "action": "launch", "url": url, "label": f"Open {url} in a new Chrome window"} for i, url in enumerate(urls)]
-    return [{**c, "control_id": None, "requires_input": False} for c in choices]
+def launch_choices():
+    """The one way to get a window that is not open yet: open the app from the Start menu."""
+    label = "Open an app that is not open yet, from the Start menu"
+    return [{"id": OPEN_APP, "action": "open_app", "label": label, "control_id": None, "requires_input": False}]
 
 
-def text_choices(instruction, limit):
-    """Candidate texts to type: quoted strings first, then every short run of words in the instruction."""
+def text_choices(instruction, limit, hints=()):
+    """Candidate texts to type: quoted strings first, then the hints, then every short run of words in the instruction."""
     quoted = re.findall(r"[\"'“”‘’](.+?)[\"'“”‘’]", instruction)
     words = [w.strip(".,;:!?\"'“”‘’") for w in instruction.split()]
     spans = [" ".join(words[i:i + n]) for n in range(1, MAX_TEXT_WORDS + 1) for i in range(len(words) - n + 1)]
-    texts = [t for t in dict.fromkeys(quoted + spans) if t][:limit]
+    texts = [t for t in dict.fromkeys(quoted + list(hints) + spans) if t][:limit]
     return {f"text_{i}": text for i, text in enumerate(texts)}
 
 

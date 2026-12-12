@@ -53,10 +53,17 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(decision.choice_id, self.action_id)
         self.assertEqual([s.kind for s in self.run.steps], ["action_selection"])
 
-    def test_missing_app_can_be_opened_from_window_selection(self):
-        decision, model = self.decide("launch_calculator")
-        self.assertEqual((decision.choice["action"], decision.choice["app"], decision.window), ("launch", "calculator", None))
-        self.assertIn("launch_chrome", model.calls[0]["choices"])
+    def test_missing_app_is_opened_by_name_and_never_asks_the_human(self):
+        shell = make_window(hwnd=9, title="Taskbar")
+        shell["class_name"] = "Shell_TrayWnd"
+        decision, model = self.decide("open_app", "text_0", windows=[self.window, shell])
+        self.assertEqual((decision.status, decision.choice_id, decision.window), ("decided", "open_app", None))
+        self.assertEqual(decision.text, "Calculator")
+        self.assertEqual([s.kind for s in self.run.steps], ["window_selection", "app_name_selection"])
+        offered = model.calls[0]["choices"]
+        self.assertIn("open_app", offered)
+        self.assertFalse(any("Taskbar" in label for label in offered.values()))
+        self.assertIn('Open "Calculator"', model.calls[1]["choices"].values())
 
     def test_typing_asks_a_second_decision_for_the_text(self):
         snapshot = build_snapshot([FakeElement("Search box", control_type="Edit", value="")])

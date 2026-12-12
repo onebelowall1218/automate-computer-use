@@ -2,9 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.apps import APPS
-
-ACTIONS = ["launch", "invoke", "set_toggle", "select", "expand", "collapse", "set_value", "read", "scroll"]
+ACTIONS = ["launch", "invoke", "set_toggle", "select", "expand", "collapse", "set_value", "submit", "read", "scroll"]
 
 
 class Target(BaseModel):
@@ -22,12 +20,11 @@ class PlanStep(BaseModel):
     on: bool | None = None
     direction: Literal["up", "down"] | None = None
     app: str | None = None
-    url: str | None = None
 
     @model_validator(mode="after")
-    def launch_names_an_app_or_url(self):
-        if self.action == "launch" and not (self.app or self.url):
-            raise ValueError("launch needs app or url; to open a web page put its address in url")
+    def launch_names_an_app(self):
+        if self.action == "launch" and not self.app:
+            raise ValueError("launch needs app, the name of the app as typed into the Start menu search")
         return self
 
     @model_validator(mode="after")
@@ -69,8 +66,8 @@ class Plan(BaseModel):
 
 SYSTEM_PROMPT = f"""You plan actions on a Windows desktop. Reply with JSON only.
 
-Actions: launch (app or url), invoke, set_toggle (on true/false), select, expand, collapse,
-set_value (text), read, scroll (direction up/down).
+Actions: launch (app), invoke, set_toggle (on true/false), select, expand, collapse,
+set_value (text), submit (click the field, press Enter), read, scroll (direction up/down).
 - invoke presses buttons and links. set_toggle is for CheckBox and switch controls, never invoke.
   select is only for choosing an item in a list or tab strip.
   To type text into a field use set_value. Always set window to the title of the window to act on.
@@ -81,9 +78,9 @@ set_value (text), read, scroll (direction up/down).
 - A target names a control by name, control_type, automation_id or ordinal (1-based, by screen
   position). Use the exact names shown in the observation.
 - window is a part of the title of the window the step acts on.
-- To open a web page use launch with url (never type into an address bar).
-- launch only these apps: {", ".join(APPS)}; or open an http, https or file url.
+- launch opens an app from the Start menu by its name (for example Calculator, Notepad, Google Chrome).
   Never launch something that is already listed under Open windows.
+- To open a web page, launch a browser, then set_value its address bar with the address, then submit it.
 - status is "continue" when you give steps. Use "done" only if the goal is already achieved and
   no steps are needed. Use "stuck" with a reason if it cannot be done.
 - checks prove the goal was reached. Only give a check whose result you can predict exactly from
@@ -111,7 +108,8 @@ Steps in order: Three, Multiply by, Five, Equals (the operator always sits betwe
 
 Example 5
 Goal: Open https://docs.python.org in Chrome
-{{"status":"continue","steps":[{{"action":"launch","url":"https://docs.python.org"}}],"checks":[{{"kind":"window_exists","window":"Python","expected":"Python"}}]}}"""
+{{"status":"continue","steps":[{{"action":"launch","app":"Google Chrome"}}],"checks":[]}}
+(the page itself is typed in the next plan, once the browser window shows its address bar)"""
 
 
 def build_prompt(instruction, windows, observations, progress=()):

@@ -12,6 +12,7 @@ PATTERN_NAMES = [
     "expand_collapse", "selection", "scroll", "range_value",
 ]
 HIDDEN_KEYS = {"handle", "hwnd", "native_handle"}
+SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}  # taskbar and desktop, not apps
 
 _WINDOW_ID_SECRET = secrets.token_bytes(32)
 
@@ -51,6 +52,11 @@ def get_open_windows():
         except Exception:
             continue
     return windows
+
+
+def find_shell_window(class_name):
+    """A taskbar or desktop window by class, for acting on it directly (never offered as an app window)."""
+    return next((w for w in get_open_windows() if w["class_name"] == class_name), None)
 
 
 def match_windows(title_part, windows=None):

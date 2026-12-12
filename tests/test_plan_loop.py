@@ -112,23 +112,23 @@ class PlanLoopTests(unittest.TestCase):
         self.assertIn("did not work after several tries", result["message"])
         self.assertIn("display is 0", llm.prompts[1])
 
-    def test_launch_is_followed_by_a_replan_and_uses_only_known_apps(self):
-        launched = []
-        launch = lambda command, title: launched.append(command) or Outcome("ok", "appeared", value=CALC)
-        steps = [PlanStep(action="launch", app="calculator"), press("Two")]
-        with patch("app.apps.launch", side_effect=launch), patch("app.apps.match_windows", return_value=[]), \
+    def test_launch_opens_the_app_by_name_then_replans_and_risky_apps_need_approval(self):
+        opened = []
+        def open_by_name(name, actuator=None, approved=False):
+            opened.append(name)
+            return Outcome("ok", "appeared", value=CALC)
+        steps = [PlanStep(action="launch", app="Calculator"), press("Two")]
+        with patch.object(plan_loop, "open_app", side_effect=open_by_name), \
              patch.object(plan_loop, "match_windows", side_effect=not_open_yet):
             result, llm, _ = self.run_plans(plan(steps, [SHOWS_FIVE]), plan([press("Two")], [SHOWS_FIVE]))
-        self.assertEqual(launched, [["calc.exe"]])
+        self.assertEqual(opened, ["Calculator"])
         self.assertEqual(len(llm.prompts), 2)
 
-        rejected, _, _ = self.run_plans(
-            plan([PlanStep(action="launch", app="powershell")], [SHOWS_FIVE]),
-            plan(status="stuck", reason="cannot launch"),
-        )
-        self.assertEqual(rejected["status"], "awaiting_human")
-        self.assertEqual(rejected["history"][0]["status"], "failed")
-        self.assertIn("unknown app", rejected["history"][0]["label"])
+        blocked = Outcome("blocked", "can change the system")
+        with patch.object(plan_loop, "open_app", return_value=blocked):
+            risky, _, _ = self.run_plans(plan([PlanStep(action="launch", app="PowerShell")], [SHOWS_FIVE]))
+        self.assertEqual(risky["status"], "awaiting_human")
+        self.assertIn("Approve", [option["label"] for option in risky["question"]["options"]][0])
 
     def test_ambiguous_window_asks_and_resumes_with_the_answer(self):
         result, _, acted = self.run_plans(

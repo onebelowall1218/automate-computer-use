@@ -34,12 +34,13 @@ class AgentSession:
         self.llm = llm or (planner_llm() if mode == "plan" else None)
         self.decider = decision_model or (decider() if mode == "decision" else None)
         self.run = Run(instruction, request_id)
-        self.actuator = actuator or (create_actuator(notify=self.run.emit) if mode == "decision" else None)
+        self.actuator = actuator or create_actuator(notify=self.run.emit)
         self.status = "running"
         self.message = None
         self.question = None
         self.pinned_window_id = None
         self.approved = set()
+        self.open_failures = Counter()
         self.blocked = None
         self.approval_message = None
         self.progress = []

@@ -2,7 +2,7 @@ import logging
 
 import requests
 
-from app.apps import open_target
+from app.app_launcher import open_app
 from app.checks import evaluate
 from app.models import ModelError
 from app.observation import observe, render, trim
@@ -153,7 +153,7 @@ def _execute(session, planned):
         step.choice_id = key
         step.label = _describe(planned)
         if planned.action == "launch":
-            outcome = _launch(session, planned)
+            outcome = _launch(session, planned, key in session.approved)
         elif window is None:
             outcome = Outcome("failed", f'no window matches "{planned.window or "the current task"}"')
         else:
@@ -169,8 +169,8 @@ def _execute(session, planned):
     return outcome
 
 
-def _launch(session, planned):
-    outcome = open_target(planned.app, planned.url)
+def _launch(session, planned, approved):
+    outcome = open_app(planned.app, session.actuator, approved)
     if outcome.ok:
         session.touched.append(outcome.value["handle"])
     return outcome
@@ -180,7 +180,8 @@ def _act(session, planned, window, key):
     selector = Selector(**planned.target.model_dump()) if planned.target else Selector()
     params = PARAMS.get(planned.action, lambda s: {})(planned)
     session.touched.append(window["handle"])
-    return run_primitive(planned.action, window["handle"], selector, approved=key in session.approved, **params)
+    return run_primitive(planned.action, window["handle"], selector, approved=key in session.approved,
+                         actuator=session.actuator, **params)
 
 
 def _window_for(session, planned):
@@ -236,5 +237,5 @@ def _key(planned):
 
 def _describe(planned):
     target = planned.target.name or planned.target.control_type if planned.target else ""
-    detail = planned.url or planned.app or planned.text or ""
+    detail = planned.app or planned.text or ""
     return " ".join(filter(None, [planned.action, target, detail, f"in {planned.window}" if planned.window else ""]))

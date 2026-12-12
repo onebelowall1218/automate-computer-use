@@ -2,7 +2,6 @@ import json
 import unittest
 from unittest.mock import patch, MagicMock
 
-from app.apps import LaunchRejected, launch_request
 from app.checks import evaluate
 from app.models import LlmHandler, LlmProvider, ModelError, Reply, create_decider, create_llm
 from app.planner import Check, Plan, Target, build_prompt
@@ -84,22 +83,12 @@ class DecisionProviderTests(unittest.TestCase):
         with self.assertRaises(ModelError):
             self.choose("gemini:gemini-decision-1", "made_up")
 
-class AppsTests(unittest.TestCase):
-    def test_known_apps_and_safe_urls_only(self):
-        self.assertEqual(launch_request("Calculator"), (["calc.exe"], "Calculator"))
-        command, title = launch_request(url="https://example.com")
-        self.assertEqual((command[-1], title), ("https://example.com", "Chrome"))
-        for bad in [dict(app="powershell"), dict(app=None), dict(url="javascript:alert(1)"), dict(url="ftp://x")]:
-            with self.assertRaises(LaunchRejected):
-                launch_request(**bad)
-
-
 class PromptTests(unittest.TestCase):
     def test_prompt_has_goal_windows_observation_and_progress_but_no_image(self):
         system, user = build_prompt("Add 2 and 3", ["Calculator"], {"Calculator": 'Button "Two"'}, ["invoke Two [ok]"])
         for text in ["Add 2 and 3", "- Calculator", 'Button "Two"', "invoke Two [ok]"]:
             self.assertIn(text, user)
-        self.assertIn("launch only these apps", system)
+        self.assertIn("launch opens an app from the Start menu", system)
 
 
 class ChecksTests(unittest.TestCase):

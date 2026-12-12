@@ -55,7 +55,7 @@ def link_ok(plan):
 
 def launch_ok(plan):
     step = plan.steps[0] if plan.steps else None
-    return bool(step) and step.action == "launch" and "example.com" in (step.url or "")
+    return bool(step) and step.action == "launch" and any(name in (step.app or "").lower() for name in ("chrome", "edge", "browser"))
 
 
 SCENARIOS = {
