@@ -11,8 +11,8 @@ from app.windows import SHELL_CLASSES, get_open_windows
 
 logger = logging.getLogger(__name__)
 
-MAX_LLM_HELPS = 3
-ADVICE_DECISIONS = 2  # how many following decisions see an LLM's advice
+MIN_LLM_HELPS = 3  # per run; longer runs get one more per 10 steps
+ADVICE_DECISIONS = 8  # how many following decisions see an LLM's advice (a board move takes several)
 SCREEN_TEXT_CHARS = 2000
 MAX_OUTLINE_STEPS = 6
 GUARDED_ERRORS = (ModelError, requests.RequestException, RuntimeError)
@@ -36,7 +36,9 @@ NO_ANSWER_MESSAGE = "Done."
 OUTLINE_SYSTEM = (f"Reply with JSON {{\"steps\": [...]}}: at most {MAX_OUTLINE_STEPS} short steps, in order, a person would take on a Windows "
                   "desktop to do the task. No explanations.")
 HELP_SYSTEM = ("Reply with JSON {\"advice\": ...}: one or two sentences telling a simple decision model what to do next "
-               "(what to look at, what to click or type). Use the screenshot and the window text. Do not list options.")
+               "(what to look at, what to click or type). Use the screenshot and the window text. Do not list options. "
+               "On a board, canvas or picture, say exactly where the next click goes: what is there and where on the screenshot it is "
+               "(left/centre/right, top/middle/bottom), whose turn it is, and if a click was just made, where the second click goes.")
 ANSWER_SYSTEM = ("Reply with JSON {\"text\": ...}: answer the task's question in a few plain sentences, using only the screenshot "
                  "and the window text. Say so if the screen does not show the answer.")
 

@@ -7,7 +7,11 @@ from app.action_executor import NeedsApprovalError, execute_action
 from app.app_launcher import open_app
 from app.decision_engine import Extras, decide
 from app.decision_space import LLM_HELP, OPEN_APP
-from app.gates import MAX_LLM_HELPS, end_gate, llm_help, start_gate
+from app.pointing import POINT, control_at, window_area
+from app.policy import needs_human
+from app.observation import observe
+from app.screen import capture_origin, capture_png, changed
+from app.gates import MIN_LLM_HELPS, end_gate, llm_help, start_gate
 from app.models import ModelError, planner_llm
 from app.questions import ask
 
@@ -15,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 WAIT_SECONDS = 2
 MAX_OPEN_ATTEMPTS = 2
+POINT_SETTLE_SECONDS = 0.6
 MAX_CHOICE_FAILURES = 2  # a choice that failed this many times in a row is no longer offered
 MIN_COMPLETE_CONFIDENCE = 0.6
 LOW_CONFIDENCE_NOTE = "You chose to finish with low confidence. Check that the screen proves the task is done; otherwise continue."
@@ -69,6 +74,11 @@ def run_decision(session, max_steps):
                 return ask(f'I could not open "{decision.text}". Open it yourself, then continue.')
             if not _open_app(session, decision.text):
                 return ask(f"Approval needed: {session.approval_message}", approval=True)
+        elif choice["id"] == POINT:
+            if run.just_executed(_point_key(decision.point)):
+                return ask(REPEATED_ACTION_MESSAGE)
+            if not _click_point(session, decision):
+                return ask(f"Approval needed: {session.approval_message}", approval=True)
         elif run.just_executed(choice["id"]):
             return ask(REPEATED_ACTION_MESSAGE)
         elif not _execute(session, decision):
@@ -80,9 +90,9 @@ def run_decision(session, max_steps):
 def _extras(session):
     """What this decision gets besides the screen: the LLM outline or advice, choices to avoid, and whether an LLM may be asked."""
     avoid = frozenset(choice_id for choice_id, count in session.failures.items() if count >= MAX_CHOICE_FAILURES)
-    may_ask = (session.gates and session.llm_helps < MAX_LLM_HELPS and not session.llm_help_failed
+    may_ask = (session.gates and session.llm_helps < max(MIN_LLM_HELPS, session.max_steps // 10) and not session.llm_help_failed
                and not session.last_was_help)
-    return Extras(session.outline, session.advice if session.advice_left else "", session.note, avoid, may_ask)
+    return Extras(session.outline, session.advice if session.advice_left else "", session.note, avoid, may_ask, session.actuator.can_point)
 
 
 def _guarded(function, session):
@@ -92,6 +102,36 @@ def _guarded(function, session):
     except (ModelError, requests.RequestException) as error:
         logger.warning("gate_failed gate=%s error=%s", function.__name__, " ".join(str(error).split())[:200])
         return None
+
+
+def _point_key(point):
+    return f"{POINT}:{point[0]},{point[1]}"
+
+
+def _click_point(session, decision):
+    """Click the screen point the decision model zoomed in on, as one step. Returns False when a human must approve it first."""
+    x, y = decision.point
+    key, window = _point_key(decision.point), decision.window
+    with session.run.step("execute") as step:
+        step.choice_id, step.label = key, f"Click at ({x}, {y}) in {window['title'][:TITLE_CHARS]}"
+        try:
+            control = control_at(observe(window["handle"], clickable=True).controls, (x, y))
+            reason = None if key in session.approved or control is None else needs_human("click", control)
+            if reason:
+                step.status, step.error = "blocked", reason
+                session.blocked, session.approval_message = key, f"{step.label} ({reason})"
+                return False
+            area, origin, before = window_area(window), capture_origin(), capture_png()
+            session.actuator.click_at(x, y, window["handle"], control.name if control else "point")
+            time.sleep(POINT_SETTLE_SECONDS)
+            moved = changed(before, capture_png(), area, origin)
+            step.status = "ok" if moved else "uncertain"
+            step.label += " -> the screen changed" if moved else " -> no visible change"
+            session.failures.clear()
+        except Exception as error:
+            step.fail(error)
+            session.failures[POINT] += 1
+    return True
 
 
 def _open_app(session, name):

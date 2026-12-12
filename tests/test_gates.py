@@ -82,7 +82,7 @@ class GateTests(SessionCase):
         self.assertTrue(decision_loop._extras(session).allow_llm_help)
         session.last_was_help = True
         self.assertFalse(decision_loop._extras(session).allow_llm_help)
-        session.last_was_help, session.llm_helps = False, gates.MAX_LLM_HELPS
+        session.last_was_help, session.llm_helps = False, gates.MIN_LLM_HELPS
         self.assertFalse(decision_loop._extras(session).allow_llm_help)
 
     def test_end_gate_reports_nothing_a_yes_no_or_a_written_answer(self):

@@ -9,7 +9,9 @@ import requests
 
 from app.decision_space import (COMMON_APP_NAMES, OPEN_APP, build_action_choices, launch_choices, llm_help_choices,
                                 system_choices, text_choices)
+from app import pointer
 from app.models.errors import ModelError
+from app.pointing import POINT, choose_point, point_choices, window_area
 from app.screen import capture_png, encode_for_model
 from app.observation import observe, snapshot_controls
 from app.windows import SHELL_CLASSES, get_open_windows, public_window
@@ -21,6 +23,7 @@ SYSTEM_IDS = {choice["id"] for choice in system_choices()}
 GROUP_PREVIEW_LABELS = 10
 GROUP_LABEL_CHARS = 60
 ACTION_COUNTS_SHOWN = 4
+READ_CHOICE_CAP = 60  # above this many actions a window's read choices are left out (the screenshot and LLM help read)
 APP_SYSTEM = ("Reply with JSON {\"text\": ...}: the plain name of the Windows app the task needs, as a person would type it "
               "into the Start menu search (for example Calculator, Notepad, Paint, Google Chrome). Empty string if unsure.")
 TEXT_SYSTEM = ("Reply with JSON {\"text\": ...}: exactly the text the instruction wants typed into the described field, "
@@ -47,6 +50,7 @@ class Extras:
     note: str = ""
     avoid: frozenset = frozenset()
     allow_llm_help: bool = False
+    allow_point: bool = False
 
     def state(self):
         shown = {"outline": self.outline, "llm_advice": self.advice, "note": self.note}
@@ -63,6 +67,7 @@ class Decision:
     windows: list = field(default_factory=list)  # public view of every visible window
     choices: list = field(default_factory=list)
     text: str | None = None  # what to type, for a choice that requires input
+    point: tuple | None = None  # screen point to click, for a system_point choice
 
     @property
     def choice(self):
@@ -125,9 +130,11 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
         raise ValueError(f"The selected window can no longer be inspected: {error}")
 
     actions = [a for a in build_action_choices(controls, window["window_id"], window["title"]) if a["id"] not in extras.avoid]
+    if len(actions) > READ_CHOICE_CAP:
+        actions = [a for a in actions if a["action"] != "read"]
     window_view = public_window(window)
     early_choice = None
-    helper = llm_help_choices() if extras.allow_llm_help else []
+    helper = (llm_help_choices() if extras.allow_llm_help else []) + (point_choices() if extras.allow_point else [])
     limit = model.max_choices - SYSTEM_CHOICE_COUNT - len(helper)
     if len(actions) > limit:  # only complex windows are routed through action groups first
         actions, early_choice = _narrow_actions(ask, instruction, window_view, actions, history, limit)
@@ -144,6 +151,12 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
         decision.status, decision.message = "invalid_decision", INVALID_CHOICE_MESSAGE
     elif choice_id == "system_human":
         decision.status, decision.message = "awaiting_human", CLARIFICATION_MESSAGE
+    elif choice_id == POINT:
+        pointer.bring_to_front(window["handle"])  # the grid is drawn on a fresh screenshot with this window on top
+        decision.point = choose_point(lambda image, *args: ask_choice(run, model, image, *args, extra_state=extras.state()),
+                                      capture_png(), window_area(window), instruction, history)
+        if decision.point is None:  # the model backed out of pointing: look again
+            decision.choice_id = "system_wait"
     elif decision.choice["requires_input"]:
         decision.text = _select_text(ask, instruction, decision.choice, history, model.max_choices - 1)
         if decision.text is None and text_llm:
@@ -270,7 +283,8 @@ def _select_action(ask, instruction, window_view, controls, actions, history, he
             "desktop is changing, system_human if the task cannot be completed safely, "
             "and system_complete only when the instruction is already complete. "
             "Never invent a choice."
-            + (" Choose system_llm only if this step needs reading, reasoning or composing that you cannot do from the options." if helper else "")
+            + (" Choose system_llm only if this step needs reading, reasoning or composing that you cannot do from the options." if any(c["id"] == "system_llm" for c in helper) else "")
+            + (" Choose system_point only if the spot to click has no listed control (a board, canvas, map or picture). If which spot to click is not obvious from the instruction, choose system_llm first so an LLM can say where it is." if any(c["id"] == POINT for c in helper) else "")
         ),
     }
     criteria = {c["id"]: c["label"] for c in actions + system_choices() + list(helper)}

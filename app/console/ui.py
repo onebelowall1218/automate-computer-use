@@ -57,8 +57,15 @@ class ConsoleWindow:
         self.instruction = ttk.Entry(frame)
         self.instruction.pack(fill="x")
         self.instruction.bind("<Return>", lambda _: self._start())
-        self.start_button = ttk.Button(frame, text="Start", command=self._start)
-        self.start_button.pack(anchor="e", pady=(4, 6))
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(4, 6))
+        self.start_button = ttk.Button(row, text="Start", command=self._start)
+        self.start_button.pack(side="right")
+        self.steps = tk.Spinbox(row, from_=10, to=1000, increment=10, width=5)
+        self.steps.delete(0, "end")
+        self.steps.insert(0, "30")
+        self.steps.pack(side="right", padx=(0, 6))
+        ttk.Label(row, text="Step limit").pack(side="right", padx=(0, 4))
 
         self.status = ttk.Label(frame, text="Idle - start a task, or wait for a run that needs you", foreground="gray")
         self.status.pack(anchor="w")
@@ -88,7 +95,7 @@ class ConsoleWindow:
         instruction = self.instruction.get().strip()
         if instruction and not (self.busy or self.run_id):
             self.instruction_text, self.seq = instruction, 0
-            self._call("Running…", self.api.start, instruction, after=0)
+            self._call("Running…", self.api.start, instruction, int(self.steps.get() or 30), after=0)
 
     def _choose(self):
         selected = self.options.curselection()

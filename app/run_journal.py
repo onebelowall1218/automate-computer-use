@@ -11,6 +11,7 @@ import uuid
 logger = logging.getLogger(__name__)
 
 LOG_ROOT = Path(__file__).resolve().parent.parent / "logs" / "runs"
+HISTORY_LIMIT = 12
 HISTORY_KINDS = {"execute", "wait", "human", "verify"}
 LLM_KINDS = {"plan", "text", "outline", "llm_help", "answer"}  # steps answered by an LLM; every other model step is a decision call
 LOW_CONFIDENCE = 0.5
@@ -121,9 +122,12 @@ class Run:
         except OSError as error:
             self._warn("journal_screenshot_failed", error)
 
-    def history(self):
-        """Executed actions, waits and human answers, as shown back to the model."""
-        return [step.summary() for step in self.steps if step.kind in HISTORY_KINDS]
+    def history(self, limit=HISTORY_LIMIT):
+        """The latest executed actions, waits and human answers, as shown back to the model; older ones are only counted."""
+        done = [step.summary() for step in self.steps if step.kind in HISTORY_KINDS]
+        if limit is None or len(done) <= limit:
+            return done
+        return [{"earlier_steps": len(done) - limit}] + done[-limit:]
 
     def just_executed(self, choice_id):
         """Whether the most recent action step already ran this choice, with no human answer since."""

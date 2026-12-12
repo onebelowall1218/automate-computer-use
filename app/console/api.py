@@ -13,8 +13,8 @@ class ConsoleApi:
     def __init__(self, base_url=DEFAULT_URL):
         self.base_url = base_url.rstrip("/")
 
-    def start(self, instruction):
-        return self._post("/agent/run", {"instruction": instruction, "background": True})
+    def start(self, instruction, max_steps=None):
+        return self._post("/agent/run", {"instruction": instruction, "background": True, **({"max_steps": max_steps} if max_steps else {})})
 
     def respond(self, run_id, choice_id=None, text=None):
         answer = {"choice_id": choice_id, "text": text, "background": True}

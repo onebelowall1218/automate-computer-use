@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 import requests
 
 from app.action_executor import (
@@ -52,6 +52,7 @@ class DecisionRequest(BaseModel):
 class AgentRunRequest(DecisionRequest):
     mode: Literal["plan", "decision"] = "decision"
     background: bool = False
+    max_steps: int | None = Field(default=None, ge=1, le=1000)
 
 
 class AnswerRequest(BaseModel):
@@ -179,7 +180,7 @@ def execute(request: ExecuteRequest):
 @app.post("/agent/run")
 def run_agent(request: AgentRunRequest, http_request: Request):
     return _agent_call(start_agent, request.instruction, http_request.state.request_id, request.mode,
-                       None, request.background)
+                       None, request.background, request.max_steps)
 
 
 @app.post("/agent/runs/{run_id}/respond")

@@ -29,8 +29,9 @@ class NotAwaitingHumanError(ValueError):
 class AgentSession:
     """One agent run that can pause for a human answer and resume from where it stopped."""
 
-    def __init__(self, instruction, request_id=None, mode="decision", llm=None, decision_model=None, actuator=None):
+    def __init__(self, instruction, request_id=None, mode="decision", llm=None, decision_model=None, actuator=None, max_steps=None):
         self.instruction = instruction
+        self.max_steps = max_steps or MAX_STEPS
         self.mode = mode
         self.llm = llm or (planner_llm() if mode == "plan" else None)
         self.decider = decision_model or (decider() if mode == "decision" else None)
@@ -71,7 +72,7 @@ class AgentSession:
         self.run.emit("status", status="running", run_id=self.run_id)
         outcome = {"status": "failed"}
         try:
-            outcome = LOOPS[self.mode](self, MAX_STEPS)
+            outcome = LOOPS[self.mode](self, self.max_steps)
         finally:
             self.status = outcome["status"]
             self.message = outcome.get("message")
@@ -127,14 +128,14 @@ class AgentSession:
                 "status": self.status, "question": self.question, "events": len(self.run.events)}
 
     def to_response(self):
-        response = {**self.summary(), "history": self.run.history(), "metrics": self.run.metrics()}
+        response = {**self.summary(), "history": self.run.history(limit=None), "metrics": self.run.metrics()}
         if self.message:
             response["message"] = self.message
         return response
 
 
-def start_agent(instruction, request_id=None, mode="decision", llm=None, background=False):
-    session = AgentSession(instruction, request_id, mode, llm)
+def start_agent(instruction, request_id=None, mode="decision", llm=None, background=False, max_steps=None):
+    session = AgentSession(instruction, request_id, mode, llm, max_steps=max_steps)
     SESSIONS[session.run_id] = session
     return (session.advance_in_background() if background else session.advance()).to_response()
 

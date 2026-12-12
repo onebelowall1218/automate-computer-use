@@ -16,6 +16,11 @@ SCREEN = (-32768, -32768, 32767, 32767)
 class Actuator(ABC):
     """How a primitive reaches the control: through UI Automation patterns, or like a person with a pointer."""
 
+    can_point = False  # whether it can click an arbitrary screen point
+
+    def click_at(self, x, y, hwnd, label):
+        raise PointerError("clicking a screen point needs the pointer actuator")
+
     @abstractmethod
     def perform(self, primitive, context):
         """Act on `context.control`; return what the primitive's verify step needs."""
@@ -35,6 +40,8 @@ class PatternActuator(Actuator):
 
 class PointerActuator(Actuator):
     """Glides the overlay cursor to the control, then clicks, types or scrolls with real input."""
+
+    can_point = True
 
     def __init__(self, overlay=None, notify=None, fallback=None):
         self.overlay = overlay or get_overlay(os.environ.get("CURSOR_OVERLAY", "1") != "0")
@@ -56,6 +63,13 @@ class PointerActuator(Actuator):
 
     def close(self):
         self.overlay.hide()
+
+    def click_at(self, x, y, hwnd, label):
+        pointer.bring_to_front(hwnd)
+        self.notify("cursor", x=x, y=y, label=label)
+        self.overlay.move_to(x, y)
+        self.overlay.pulse()
+        pointer.click(x, y, hwnd)
 
     def _aim(self, context):
         """Glide to the control's centre and return the point; PointerError when it cannot be reached."""
