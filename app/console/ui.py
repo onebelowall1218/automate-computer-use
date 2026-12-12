@@ -7,8 +7,8 @@ from app.console import CONSOLE_TITLE
 from app.console.win32 import foreground_window, make_unobtrusive, restore_foreground, window_handle
 
 WIDTH, HEIGHT, MARGIN = 380, 440, 16
-POLL_MS, PUMP_MS, FOCUS_MS = 2000, 100, 300
-LABEL_CHARS = 55
+PUMP_MS, FOCUS_MS = 100, 300
+OPTION_ROWS = 5
 
 
 class ConsoleWindow:
@@ -18,8 +18,8 @@ class ConsoleWindow:
         self.api = api
         self.events = queue.Queue()
         self.busy = False
-        self.polling = False
-        self.run_id = None
+        self.run_id = None  # set only while a run waits for a human answer
+        self.option_ids = []
         self.previous_foreground = None
 
         self.root = tk.Tk()
@@ -27,12 +27,13 @@ class ConsoleWindow:
         self.root.attributes("-topmost", True)
         self._place()
         self._build()
+        self._set_controls()
         self.root.update_idletasks()
         make_unobtrusive(self.root)
 
     def run(self):
         self._pump()
-        self._poll()
+        self._call("Checking for a waiting run…", self._pending_run)
         self._track_foreground()
         self.root.mainloop()
 
@@ -56,13 +57,17 @@ class ConsoleWindow:
         self.status.pack(anchor="w")
         self.prompt = ttk.Label(frame, wraplength=WIDTH - 40, justify="left")
         self.prompt.pack(anchor="w", pady=6)
-        self.options = ttk.Frame(frame)
-        self.options.pack(fill="x")
 
-        self.answer = ttk.Entry(frame, state="disabled")
-        self.answer.pack(fill="x", pady=(8, 0))
+        self.options = tk.Listbox(frame, height=OPTION_ROWS, exportselection=False)
+        self.options.pack(fill="x")
+        self.options.bind("<Double-Button-1>", lambda _: self._choose())
+        self.choose_button = ttk.Button(frame, text="Choose", command=self._choose)
+        self.choose_button.pack(anchor="e", pady=4)
+
+        self.answer = ttk.Entry(frame)
+        self.answer.pack(fill="x")
         self.answer.bind("<Return>", lambda _: self._send_text())
-        self.send_button = ttk.Button(frame, text="Send", command=self._send_text, state="disabled")
+        self.send_button = ttk.Button(frame, text="Send", command=self._send_text)
         self.send_button.pack(anchor="e", pady=4)
 
         self.log = tk.Text(frame, height=8, state="disabled", wrap="word")
@@ -70,8 +75,13 @@ class ConsoleWindow:
 
     def _start(self):
         instruction = self.instruction.get().strip()
-        if instruction and not self.busy:
+        if instruction and not (self.busy or self.run_id):
             self._call("Running…", self.api.start, instruction)
+
+    def _choose(self):
+        selected = self.options.curselection()
+        if selected:
+            self._respond(choice_id=self.option_ids[selected[0]])
 
     def _send_text(self):
         text = self.answer.get().strip()
@@ -87,6 +97,7 @@ class ConsoleWindow:
             return
         self.busy = True
         self.status.config(text=status)
+        self._set_controls()
         threading.Thread(target=self._work, args=(function, args), daemon=True).start()
 
     def _work(self, function, args):
@@ -98,29 +109,19 @@ class ConsoleWindow:
     def _pump(self):
         while not self.events.empty():
             kind, value = self.events.get()
-            if kind == "pending":
-                self.polling = False
-                if not (self.busy or self.run_id) and value:
-                    self._show(value[0])
-                continue
             self.busy = False
             if kind == "error":
                 self.status.config(text=f"Error: {value}")
-            else:
+            elif value:
                 self._show(value)
+            else:
+                self.status.config(text="Idle - start a task")
+            self._set_controls()
         self.root.after(PUMP_MS, self._pump)
 
-    def _poll(self):
-        if not (self.polling or self.busy or self.run_id):
-            self.polling = True
-            threading.Thread(target=self._fetch_pending, daemon=True).start()
-        self.root.after(POLL_MS, self._poll)
-
-    def _fetch_pending(self):
-        try:
-            self.events.put(("pending", self.api.pending()))
-        except Exception:
-            self.events.put(("pending", []))
+    def _pending_run(self):
+        runs = self.api.pending()
+        return runs[0] if runs else None
 
     def _track_foreground(self):
         current = foreground_window()
@@ -135,26 +136,32 @@ class ConsoleWindow:
         self._log(f"{run['status']}: {detail}")
         self.status.config(text=run["status"])
         if run["status"] != "awaiting_human" or not question:
-            self.run_id = None
             return
 
         self.run_id = run["run_id"]
         self.prompt.config(text=question["prompt"])
+        self.option_ids = [option["id"] for option in question["options"]]
         for option in question["options"]:
-            ttk.Button(
-                self.options, text=option["label"][:LABEL_CHARS],
-                command=lambda choice=option["id"]: self._respond(choice_id=choice),
-            ).pack(fill="x", pady=1)
-        self.answer.config(state="normal")
-        self.send_button.config(state="normal")
+            self.options.insert("end", option["label"])
 
     def _clear_question(self):
+        self.run_id = None
         self.prompt.config(text="")
-        for button in self.options.winfo_children():
-            button.destroy()
+        self.option_ids = []
+        self._enable(True, self.options, self.answer)
+        self.options.delete(0, "end")
         self.answer.delete(0, "end")
-        self.answer.config(state="disabled")
-        self.send_button.config(state="disabled")
+
+    def _set_controls(self):
+        """Start is usable only when idle; answering only while a run waits and no call is in flight."""
+        answering = bool(self.run_id) and not self.busy
+        self._enable(not (self.busy or self.run_id), self.instruction, self.start_button)
+        self._enable(answering, self.options, self.choose_button, self.answer, self.send_button)
+
+    @staticmethod
+    def _enable(enabled, *widgets):
+        for widget in widgets:
+            widget.config(state="normal" if enabled else "disabled")
 
     def _log(self, line):
         self.log.config(state="normal")
