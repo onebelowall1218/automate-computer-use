@@ -35,6 +35,8 @@ def resolve(snapshot, selector, pattern=None):
         return Match()
 
     if selector.ordinal is not None:
+        best = max(score for score, _ in scored)  # count only controls that look like the named one
+        scored = [(score, control) for score, control in scored if score == best]
         ordered = sorted((c for _, c in scored), key=_position)
         index = selector.ordinal - 1
         chosen = ordered[index] if 0 <= index < len(ordered) else None

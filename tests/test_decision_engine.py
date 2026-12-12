@@ -77,6 +77,17 @@ class DecideTests(unittest.TestCase):
         self.assertEqual((decision.choice_id, decision.text), (type_id, "hello"))
         self.assertEqual(self.run.steps[-1].kind, "text_selection")
 
+    def test_controls_with_the_same_name_get_numbered_labels_and_an_occurrence(self):
+        controls = snapshot_controls(build_snapshot([
+            FakeElement("Brave Browser", invoke=True, rect=(0, 200, 10, 210)),
+            FakeElement("Brave Browser", invoke=True, rect=(0, 100, 10, 110)),
+            FakeElement("Search", invoke=True),
+        ]))
+        by_control = {c["control_id"]: c for c in build_action_choices(controls, "w", "Store")}
+        self.assertEqual((by_control[0]["label"], by_control[0]["occurrence"]), ("Invoke control: Brave Browser [2 of 2]", 2))
+        self.assertEqual((by_control[1]["label"], by_control[1]["occurrence"]), ("Invoke control: Brave Browser [1 of 2]", 1))
+        self.assertEqual((by_control[2]["label"], by_control[2]["occurrence"]), ("Invoke control: Search", None))
+
     def test_console_window_is_hidden_from_discovery(self):
         from app.console import CONSOLE_TITLE
         from app import windows

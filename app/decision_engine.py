@@ -7,7 +7,8 @@ import logging
 from pydantic import BaseModel
 import requests
 
-from app.decision_space import COMMON_APP_NAMES, OPEN_APP, build_action_choices, launch_choices, system_choices, text_choices
+from app.decision_space import (COMMON_APP_NAMES, OPEN_APP, build_action_choices, launch_choices, llm_help_choices,
+                                system_choices, text_choices)
 from app.models.errors import ModelError
 from app.screen import capture_png, encode_for_model
 from app.observation import observe, snapshot_controls
@@ -35,6 +36,21 @@ INVALID_CHOICE_MESSAGE = "The decision model returned a choice that is not avail
 
 class TypedText(BaseModel):
     text: str = ""
+
+
+@dataclass
+class Extras:
+    """What the session adds to a decision: an LLM outline or advice, a note, choices to leave out, and whether an LLM may be asked."""
+
+    outline: list = field(default_factory=list)
+    advice: str = ""
+    note: str = ""
+    avoid: frozenset = frozenset()
+    allow_llm_help: bool = False
+
+    def state(self):
+        shown = {"outline": self.outline, "llm_advice": self.advice, "note": self.note}
+        return {key: value for key, value in shown.items() if value}
 
 
 @dataclass
@@ -73,12 +89,13 @@ class Decision:
         return response
 
 
-def decide(instruction, history, run, model, pinned_window_id=None, text_llm=None) -> Decision:
+def decide(instruction, history, run, model, pinned_window_id=None, text_llm=None, extras=None) -> Decision:
     """Pick a window (or use the human's pick), then an action in it; one step per model call."""
     png = capture_png()
     run.save_screenshot(png)
     image = encode_for_model(png)
-    ask = partial(ask_choice, run, model, image)
+    extras = extras or Extras()
+    ask = partial(ask_choice, run, model, image, extra_state=extras.state())
 
     try:
         windows = get_open_windows()
@@ -107,10 +124,11 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
     except Exception as error:
         raise ValueError(f"The selected window can no longer be inspected: {error}")
 
-    actions = build_action_choices(controls, window["window_id"], window["title"])
+    actions = [a for a in build_action_choices(controls, window["window_id"], window["title"]) if a["id"] not in extras.avoid]
     window_view = public_window(window)
     early_choice = None
-    limit = model.max_choices - SYSTEM_CHOICE_COUNT
+    helper = llm_help_choices() if extras.allow_llm_help else []
+    limit = model.max_choices - SYSTEM_CHOICE_COUNT - len(helper)
     if len(actions) > limit:  # only complex windows are routed through action groups first
         actions, early_choice = _narrow_actions(ask, instruction, window_view, actions, history, limit)
 
@@ -118,8 +136,8 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
         choice_id, confidence = early_choice
         choices = system_choices() if choice_id in SYSTEM_IDS else []
     else:
-        choices = actions + system_choices()
-        choice_id, confidence = _select_action(ask, instruction, window_view, controls, actions, history)
+        choices = actions + system_choices() + helper
+        choice_id, confidence = _select_action(ask, instruction, window_view, controls, actions, history, helper)
 
     decision = Decision(choice_id=choice_id, confidence=confidence, window=window, windows=public_windows, choices=choices)
     if decision.choice is None:
@@ -135,8 +153,9 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
     return decision
 
 
-def ask_choice(run, model, image, kind, state, instructions, criteria):
+def ask_choice(run, model, image, kind, state, instructions, criteria, extra_state=None):
     """Ask the decision model one single-choice question as a recorded step; return (choice, confidence)."""
+    state = {**state, **(extra_state or {})}
     with run.step(kind) as step:
         step.choices = len(criteria)
         run.emit("choices", kind=kind, total=len(criteria), by_action=_action_counts(kind, criteria))
@@ -238,7 +257,7 @@ def _narrow_actions(ask, instruction, window_view, actions, history, limit):
     return node["actions"], None
 
 
-def _select_action(ask, instruction, window_view, controls, actions, history):
+def _select_action(ask, instruction, window_view, controls, actions, history, helper=()):
     action_ids = {action["control_id"] for action in actions}
     relevant = [{key: c[key] for key in CONTROL_FIELDS if key in c} for c in controls if c["id"] in action_ids]
     state = {
@@ -251,9 +270,10 @@ def _select_action(ask, instruction, window_view, controls, actions, history):
             "desktop is changing, system_human if the task cannot be completed safely, "
             "and system_complete only when the instruction is already complete. "
             "Never invent a choice."
+            + (" Choose system_llm only if this step needs reading, reasoning or composing that you cannot do from the options." if helper else "")
         ),
     }
-    criteria = {c["id"]: c["label"] for c in actions + system_choices()}
+    criteria = {c["id"]: c["label"] for c in actions + system_choices() + list(helper)}
     instructions = "Choose exactly one generated action or system choice."
     return ask("action_selection", state, instructions, criteria)
 

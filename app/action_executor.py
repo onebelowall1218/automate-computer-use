@@ -54,6 +54,7 @@ def execute_action(window_id: str, choice_id: str, expected_window=None, approve
             name=choice["control_name"] or None,
             control_type=choice["control_type"],
             automation_id=choice["automation_id"] or None,
+            ordinal=choice.get("occurrence"),
         )
         outcome = run_primitive(primitive, window["handle"], selector, approved=approved,
                                 snapshot=snapshot, actuator=actuator, **params)

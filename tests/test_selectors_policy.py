@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import unittest
 
 from app.observation import build_snapshot
@@ -55,6 +56,17 @@ class SelectorTests(unittest.TestCase):
 class PolicyTests(unittest.TestCase):
     def control(self, name="", automation_id=""):
         return snapshot_of(FakeElement(name, automation_id, invoke=True)).controls[0]
+
+    def test_ordinal_counts_only_the_best_name_matches(self):
+        snapshot = build_snapshot([FakeElement("Brave Browser App", invoke=True, rect=(0, 300, 10, 310)),
+                                   FakeElement("Brave Browser App", invoke=True, rect=(0, 100, 10, 110)),
+                                   FakeElement("Brave Browser", invoke=True, rect=(0, 0, 10, 10))])
+        match = resolve(snapshot, Selector(name="Brave Browser App", ordinal=2), "invoke")
+        self.assertEqual(match.control.rectangle[1], 300)
+
+    def test_install_and_download_need_a_human(self):
+        for name in ("Install", "Download now"):
+            self.assertIsNotNone(needs_human("invoke", SimpleNamespace(name=name, automation_id="")))
 
     def test_risky_names_need_a_human(self):
         for name in ("Delete", "Close tab", "Sign out", "Pay now"):

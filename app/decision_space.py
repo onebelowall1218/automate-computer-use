@@ -23,6 +23,8 @@ OPEN_APP = "open_app"
 COMMON_APP_NAMES = ("Calculator", "Notepad", "Paint", "Microsoft Edge", "Google Chrome", "File Explorer", "Word", "Excel",
                     "PowerPoint", "Settings", "Snipping Tool", "Clock", "Photos", "Calendar", "Mail", "Microsoft Store")
 
+LLM_HELP = "system_llm"
+
 SYSTEM_CHOICES = [
     {"id": "system_wait", "action": "wait", "label": "Wait and observe again"},
     {"id": "system_human", "action": "human_handover", "label": "Request human intervention"},
@@ -35,38 +37,67 @@ def system_choices():
 
 
 def build_action_choices(controls, window_id, window_title):
-    """One choice per supported action on every visible, enabled control."""
-    choices = []
-    for control in controls:
-        if not (control.get("visible") and control.get("enabled")):
-            continue
-        patterns = control.get("supported_patterns", {})
-        name = control.get("name") or control.get("automation_id") or control.get("control_type")
-        identity = _identity(control)
+    """One choice per supported action on every visible, enabled control.
 
-        seen = set()
-        extra = [SUBMIT_ACTION] if patterns.get("value") else []
-        if not any(patterns.get(pattern) for pattern in ACTION_MAPPING) and control.get("control_type") in CLICKABLE_TYPES:
-            extra.append(CLICK_ACTION)
-        for pattern, actions in [*((p, a) for p, a in ACTION_MAPPING.items() if patterns.get(p)), ("pointer", extra)]:
-            for action, label in actions:
-                if action in seen:
-                    continue
-                seen.add(action)
-                choices.append({
-                    # The identity suffix makes the id go stale if the control changes underneath it.
-                    "id": f"{window_id}_control_{control['id']}_{action}_{identity}",
-                    "control_id": control["id"],
-                    "control_name": control.get("name", ""),
-                    "control_type": control.get("control_type", ""),
-                    "automation_id": control.get("automation_id", ""),
-                    "action": action,
-                    "label": f"{label}: {name}",
-                    "requires_input": action in INPUT_ACTIONS,
-                    "window_id": window_id,
-                    "window_title": window_title,
-                })
+    Controls that look the same (type, name, automation id) and offer the same action get an
+    occurrence number by screen position, shown in the label, so they can be told apart and found again.
+    """
+    offers = [(control, pattern, action, label)
+              for control in controls if control.get("visible") and control.get("enabled")
+              for pattern, action, label in _offers(control)]
+    peers = {}
+    for control, pattern, _, _ in offers:
+        peers.setdefault((_key(control), pattern), []).append(control)
+    for group in peers.values():
+        group.sort(key=_position)
+
+    choices = []
+    for control, pattern, action, label in offers:
+        group = peers[(_key(control), pattern)]
+        occurrence = next(index for index, peer in enumerate(group, 1) if peer is control)
+        name = control.get("name") or control.get("automation_id") or control.get("control_type")
+        choices.append({
+            # The identity suffix makes the id go stale if the control changes underneath it.
+            "id": f"{window_id}_control_{control['id']}_{action}_{_identity(control)}",
+            "control_id": control["id"],
+            "control_name": control.get("name", ""),
+            "control_type": control.get("control_type", ""),
+            "automation_id": control.get("automation_id", ""),
+            "action": action,
+            "label": f"{label}: {name}" + (f" [{occurrence} of {len(group)}]" if len(group) > 1 else ""),
+            "occurrence": occurrence if len(group) > 1 else None,
+            "requires_input": action in INPUT_ACTIONS,
+            "window_id": window_id,
+            "window_title": window_title,
+        })
     return choices
+
+
+def _offers(control):
+    """(pattern, action, label) for each distinct action a control supports; pattern is None for pointer-only actions."""
+    patterns = control.get("supported_patterns", {})
+    offered = [(pattern, action, label) for pattern, actions in ACTION_MAPPING.items() if patterns.get(pattern) for action, label in actions]
+    if patterns.get("value"):
+        offered.append((None, *SUBMIT_ACTION))
+    if not any(patterns.get(pattern) for pattern in ACTION_MAPPING) and control.get("control_type") in CLICKABLE_TYPES:
+        offered.append((None, *CLICK_ACTION))
+    seen = set()
+    return [offer for offer in offered if not (offer[1] in seen or seen.add(offer[1]))]
+
+
+def _key(control):
+    return (control.get("control_type"), control.get("name"), control.get("automation_id"))
+
+
+def _position(control):
+    rectangle = control.get("rectangle") or {}
+    return (rectangle.get("top", 0), rectangle.get("left", 0))
+
+
+def llm_help_choices():
+    """Offered only while the run may still ask an LLM for advice."""
+    label = "This step is too hard for me (needs reading, reasoning or composing). Ask an LLM for advice"
+    return [{"id": LLM_HELP, "action": "llm_help", "label": label, "control_id": None, "requires_input": False}]
 
 
 def launch_choices():

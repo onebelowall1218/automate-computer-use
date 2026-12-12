@@ -1,5 +1,6 @@
 from collections import Counter
 import logging
+import os
 import threading
 
 from app.actuators import create_actuator
@@ -41,6 +42,13 @@ class AgentSession:
         self.pinned_window_id = None
         self.approved = set()
         self.open_failures = Counter()
+        self.failures = Counter()  # consecutive failures per choice id
+        self.gates = os.environ.get("LLM_GATES", "1") != "0"
+        self.gated = False
+        self.outline, self.advice, self.advice_left, self.note = [], "", 0, ""
+        self.llm_helps, self.llm_help_failed, self.last_was_help = 0, False, False
+        self.last_window = None
+        self.complete_rechecked = False
         self.blocked = None
         self.approval_message = None
         self.progress = []

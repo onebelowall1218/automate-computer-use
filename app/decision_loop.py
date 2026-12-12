@@ -1,16 +1,24 @@
+import logging
 import time
 
 import requests
 
 from app.action_executor import NeedsApprovalError, execute_action
 from app.app_launcher import open_app
-from app.decision_engine import decide
-from app.decision_space import OPEN_APP
+from app.decision_engine import Extras, decide
+from app.decision_space import LLM_HELP, OPEN_APP
+from app.gates import MAX_LLM_HELPS, end_gate, llm_help, start_gate
 from app.models import ModelError, planner_llm
 from app.questions import ask
 
+logger = logging.getLogger(__name__)
+
 WAIT_SECONDS = 2
 MAX_OPEN_ATTEMPTS = 2
+MAX_CHOICE_FAILURES = 2  # a choice that failed this many times in a row is no longer offered
+MIN_COMPLETE_CONFIDENCE = 0.6
+LOW_CONFIDENCE_NOTE = "You chose to finish with low confidence. Check that the screen proves the task is done; otherwise continue."
+UNSURE_MESSAGE = "I am not sure the task is done. Continue, or stop."
 TITLE_CHARS = 40
 READ_CHARS = 200
 REPEATED_ACTION_MESSAGE = "The same action was just run again. If the task is already done, stop it; otherwise continue."
@@ -19,14 +27,19 @@ REPEATED_ACTION_MESSAGE = "The same action was just run again. If the task is al
 def run_decision(session, max_steps):
     """Ask the decision model for one action at a time until the task ends or a human is needed."""
     run = session.run
+    if session.gates and not session.gated:
+        session.gated = True
+        _guarded(start_gate, session)
     while len(run.steps) < max_steps:
         if session.cancel_requested:
             return {"status": "cancelled"}
         pinned, session.pinned_window_id = session.pinned_window_id, None
         try:
-            decision = decide(session.instruction, run.history(), run, session.decider, pinned, planner_llm)
+            decision = decide(session.instruction, run.history(), run, session.decider, pinned, planner_llm, _extras(session))
         except (ModelError, requests.RequestException) as error:
             return {"status": "error", "message": f"The decision model failed: {error}"}
+        session.note, session.advice_left = "", max(0, session.advice_left - 1)
+        session.last_window = decision.window or session.last_window
 
         if decision.status == "awaiting_human":
             return ask(decision.message, None if decision.window else decision.windows)
@@ -34,9 +47,21 @@ def run_decision(session, max_steps):
             return {"status": "error", "message": decision.message}
 
         choice = decision.choice
+        session.last_was_help = choice["id"] == LLM_HELP
         if choice["id"] == "system_complete":
-            return {"status": "completed"}
-        if choice["id"] == "system_wait":
+            if decision.confidence is not None and decision.confidence < MIN_COMPLETE_CONFIDENCE:
+                if session.complete_rechecked:
+                    session.complete_rechecked = False
+                    return ask(UNSURE_MESSAGE)
+                session.complete_rechecked, session.note = True, LOW_CONFIDENCE_NOTE
+                if _extras(session).allow_llm_help:  # a finish the decision model doubts is exactly what an LLM can check
+                    llm_help(session, decision.window)
+                continue
+            session.complete_rechecked = False
+            return {"status": "completed", "message": _guarded(end_gate, session) if session.gates else None}
+        if choice["id"] == LLM_HELP:
+            llm_help(session, decision.window)
+        elif choice["id"] == "system_wait":
             with run.step("wait"):
                 time.sleep(WAIT_SECONDS)
         elif choice["id"] == OPEN_APP:
@@ -50,6 +75,23 @@ def run_decision(session, max_steps):
             return ask(f"Approval needed: {session.approval_message}", approval=True)
 
     return {"status": "max_steps_reached", "message": "The agent reached its step limit."}
+
+
+def _extras(session):
+    """What this decision gets besides the screen: the LLM outline or advice, choices to avoid, and whether an LLM may be asked."""
+    avoid = frozenset(choice_id for choice_id, count in session.failures.items() if count >= MAX_CHOICE_FAILURES)
+    may_ask = (session.gates and session.llm_helps < MAX_LLM_HELPS and not session.llm_help_failed
+               and not session.last_was_help)
+    return Extras(session.outline, session.advice if session.advice_left else "", session.note, avoid, may_ask)
+
+
+def _guarded(function, session):
+    """A gate is an extra: if its decision model fails the run goes on without it."""
+    try:
+        return function(session)
+    except (ModelError, requests.RequestException) as error:
+        logger.warning("gate_failed gate=%s error=%s", function.__name__, " ".join(str(error).split())[:200])
+        return None
 
 
 def _open_app(session, name):
@@ -80,6 +122,7 @@ def _execute(session, decision):
                                     approved=choice["id"] in session.approved, text=decision.text,
                                     actuator=session.actuator)
             step.status = result["status"]
+            session.failures.clear()
             step.label += f" -> {result['evidence']}"
             if result["value"]:
                 step.label += f": {str(result['value'])[:READ_CHARS]}"
@@ -89,4 +132,5 @@ def _execute(session, decision):
             return False
         except Exception as error:
             step.fail(error)
+            session.failures[choice["id"]] += 1
     return True

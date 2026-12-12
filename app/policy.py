@@ -3,7 +3,7 @@ import re
 SAFE_PRIMITIVES = {"read", "scroll"}
 RISKY_WORDS = (
     "close", "delete", "remove", "uninstall", "erase", "format", "send", "pay",
-    "purchase", "buy", "submit", "sign out", "log out", "shut down", "restart",
+    "purchase", "buy", "install", "download", "submit", "sign out", "log out", "shut down", "restart",
 )
 RISKY_PATTERN = re.compile(r"\b(" + "|".join(RISKY_WORDS) + r")\b", re.IGNORECASE)
 

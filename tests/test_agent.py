@@ -25,7 +25,7 @@ def fake_decide(*decisions, pins=None):
     """Return a decide() stand-in that records one model step per call."""
     queue = list(decisions)
 
-    def decide(instruction, history, run, model, pinned=None, text_llm=None):
+    def decide(instruction, history, run, model, pinned=None, text_llm=None, extras=None):
         if pins is not None:
             pins.append(pinned)
         result = queue.pop(0)

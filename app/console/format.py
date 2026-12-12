@@ -1,6 +1,7 @@
 CHOICE_KINDS = {"window_selection", "action_routing", "action_selection", "text_selection"}
 MARKS = {"ok": "✔", "uncertain": "?", "failed": "✘", "blocked": "⏸"}
 LABEL_CHARS = 70
+LOW_CONFIDENCE = 0.5
 
 
 def format_event(event):
@@ -14,7 +15,7 @@ def format_event(event):
     if kind == "step_end":
         parts = [f"{MARKS.get(event['status'], '·')} {event['number']} {(event['label'] or event['kind'])[:LABEL_CHARS]}"]
         if event.get("confidence") is not None:
-            parts.append(f"{event['confidence']:.2f}")
+            parts.append(f"{event['confidence']:.2f}" + (" ⚠ low confidence" if event["confidence"] < LOW_CONFIDENCE else ""))
         parts.append(f"{event['duration_ms'] / 1000:.1f}s")
         if event.get("model"):
             parts += [event["model"], f"{_tokens(event['input_tokens'])} tok"]

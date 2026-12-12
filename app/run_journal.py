@@ -12,7 +12,8 @@ logger = logging.getLogger(__name__)
 
 LOG_ROOT = Path(__file__).resolve().parent.parent / "logs" / "runs"
 HISTORY_KINDS = {"execute", "wait", "human", "verify"}
-LLM_KINDS = {"plan", "text"}  # steps answered by an LLM; every other model step is a decision call
+LLM_KINDS = {"plan", "text", "outline", "llm_help", "answer"}  # steps answered by an LLM; every other model step is a decision call
+LOW_CONFIDENCE = 0.5
 
 
 def utc_now():
@@ -154,6 +155,7 @@ class Run:
             "context_tokens": tokens_in + tokens_out,
             "fallbacks": sum(step.fallback for step in calls),
             "model_seconds": round(sum(step.duration_ms for step in calls) / 1000, 2),
+            "low_confidence_steps": sum(step.confidence is not None and step.confidence < LOW_CONFIDENCE for step in calls),
             "choices_avg": round(sum(offered) / len(offered), 1) if offered else 0,
             "choices_max": max(offered, default=0),
             "by_model": by_model,
