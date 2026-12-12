@@ -89,6 +89,7 @@ def _plan(session):
         system, user = build_prompt(session.instruction, titles, observations, session.progress)
         result = session.llm.ask_json(Plan, system, user)
         plan = result.value
+        step.model, step.input_tokens, step.output_tokens = result.model or None, result.prompt_tokens, result.output_tokens
         step.label = f"{plan.status}: {len(plan.steps)} step(s), {len(plan.checks)} check(s), {result.seconds:.1f}s"
         step.detail = plan.model_dump_json(exclude_none=True, exclude_defaults=True, indent=2)
     return plan

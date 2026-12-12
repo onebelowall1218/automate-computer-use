@@ -1,3 +1,4 @@
+from collections import Counter
 import logging
 
 from app.decision_loop import run_decision
@@ -97,7 +98,7 @@ class AgentSession:
                 "status": self.status, "question": self.question}
 
     def to_response(self):
-        response = {**self.summary(), "history": self.run.history()}
+        response = {**self.summary(), "history": self.run.history(), "metrics": self.run.metrics()}
         if self.message:
             response["message"] = self.message
         return response
@@ -117,6 +118,14 @@ def get_session(run_id):
     if run_id not in SESSIONS:
         raise UnknownRunError("Run not found.")
     return SESSIONS[run_id]
+
+
+def total_metrics():
+    """Model usage across every run since the server started."""
+    totals = Counter()
+    for session in SESSIONS.values():
+        totals.update(session.run.metrics())
+    return {"runs": len(SESSIONS), **{name: round(value, 2) for name, value in totals.items()}}
 
 
 def list_sessions():

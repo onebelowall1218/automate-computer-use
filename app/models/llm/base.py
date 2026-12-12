@@ -16,6 +16,7 @@ class LlmResult:
     prompt_tokens: int = 0
     output_tokens: int = 0
     repaired: bool = False
+    model: str = ""
 
 
 class LlmProvider(ABC):

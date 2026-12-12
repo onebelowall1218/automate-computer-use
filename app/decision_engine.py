@@ -124,6 +124,7 @@ def ask_choice(run, model, image, kind, state, instructions, criteria):
     with run.step(kind) as step:
         answer = model.choose(state, [image], instructions, criteria)
         step.choice_id, step.confidence, step.label = answer.choice, answer.confidence, criteria[answer.choice]
+        step.model, step.input_tokens, step.fallback = answer.model or None, answer.prompt_tokens, answer.fallback
         if answer.probabilities:
             top = sorted(answer.probabilities.items(), key=lambda item: -item[1])[:3]
             step.detail = json.dumps({key: round(value, 3) for key, value in top}, indent=2)

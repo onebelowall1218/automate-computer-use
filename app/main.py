@@ -21,6 +21,7 @@ from app.agent import (
     list_sessions,
     resume_agent,
     start_agent,
+    total_metrics,
 )
 from app.decision_engine import decide
 from app.decision_space import build_action_choices, system_choices
@@ -180,6 +181,11 @@ def run_agent(request: AgentRunRequest, http_request: Request):
 @app.post("/agent/runs/{run_id}/respond")
 def respond_to_agent(run_id: str, answer: AnswerRequest):
     return _agent_call(resume_agent, run_id, answer.choice_id, answer.text)
+
+
+@app.get("/metrics")
+def metrics():
+    return total_metrics()
 
 
 @app.get("/agent/runs")

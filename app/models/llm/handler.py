@@ -24,7 +24,7 @@ class LlmHandler:
         started, tokens = perf_counter(), [0, 0]
         reply = self._complete(messages, schema, images, tokens)
         try:
-            return LlmResult(schema.model_validate_json(reply), perf_counter() - started, *tokens)
+            return LlmResult(schema.model_validate_json(reply), perf_counter() - started, *tokens, model=self.model)
         except (ValidationError, ValueError) as error:
             logger.warning("llm_invalid_output model=%s error=%s", self.model, " ".join(str(error).split())[:300])
             messages += [{"role": "assistant", "content": reply},
@@ -33,7 +33,7 @@ class LlmHandler:
             value = schema.model_validate_json(self._complete(messages, schema, images, tokens))
         except (ValidationError, ValueError) as error:
             raise ModelError(f"model returned invalid JSON twice: {error}") from error
-        return LlmResult(value, perf_counter() - started, *tokens, repaired=True)
+        return LlmResult(value, perf_counter() - started, *tokens, repaired=True, model=self.model)
 
     def _complete(self, messages, schema, images, tokens):
         reply = self.provider.complete(messages, schema, images)

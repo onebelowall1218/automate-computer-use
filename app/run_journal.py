@@ -35,6 +35,10 @@ class Step:
     duration_ms: float = 0.0
     screenshot: str | None = None
     detail: str | None = None  # raw plan JSON or similar, written to the journal
+    model: str | None = None  # set on steps that called a decision model or an LLM
+    input_tokens: int = 0
+    output_tokens: int = 0
+    fallback: bool = False  # answered by a fallback model
 
     def fail(self, error):
         self.status, self.error = "failed", str(error)
@@ -103,6 +107,18 @@ class Run:
                 return False
         return False
 
+    def metrics(self):
+        """Model usage so far: calls, context (input tokens) and fallbacks."""
+        calls = [step for step in self.steps if step.model]
+        return {
+            "decision_calls": sum(step.kind != "plan" for step in calls),
+            "llm_calls": sum(step.kind == "plan" for step in calls),
+            "input_tokens": sum(step.input_tokens for step in calls),
+            "output_tokens": sum(step.output_tokens for step in calls),
+            "fallbacks": sum(step.fallback for step in calls),
+            "model_seconds": round(sum(step.duration_ms for step in calls) / 1000, 2),
+        }
+
     def pause(self, message=None):
         self._write(f"\n## Paused: awaiting human\n\n- Timestamp (UTC): {utc_now()}\n"
                     f"- Question: {one_line(message)}\n")
@@ -111,26 +127,29 @@ class Run:
 
     def finish(self, status, message=None):
         duration_ms = (perf_counter() - self._started) * 1000
+        metrics = self.metrics()
         lines = [
             "\n## Run complete\n",
             f"- Timestamp (UTC): {utc_now()}",
             f"- Outcome: `{one_line(status)}`",
             f"- Total duration: {duration_ms:.1f} ms",
+            *[f"- {name}: {value}" for name, value in metrics.items()],
         ]
         if message:
             lines.append(f"- Message: {one_line(message)}")
         self._write("\n".join(lines) + "\n")
         logger.info(
-            "run_completed request_id=%s run_id=%s status=%s steps=%s duration_ms=%.1f",
+            "run_completed request_id=%s run_id=%s status=%s steps=%s duration_ms=%.1f %s",
             self.request_id, self.run_id, status, len(self.steps), duration_ms,
+            " ".join(f"{name}={value}" for name, value in metrics.items()),
         )
 
     def _record(self, step):
         logger.info(
             "step_completed request_id=%s run_id=%s step=%s kind=%s choice_id=%s "
-            "status=%s duration_ms=%.1f",
+            "status=%s duration_ms=%.1f model=%s input_tokens=%s fallback=%s",
             self.request_id, self.run_id, step.number, step.kind, step.choice_id,
-            step.status, step.duration_ms,
+            step.status, step.duration_ms, step.model, step.input_tokens, step.fallback,
         )
         confidence = "(unavailable)" if step.confidence is None else step.confidence
         lines = [
@@ -142,6 +161,9 @@ class Run:
             f"- Status: `{step.status}`",
             f"- Duration: {step.duration_ms:.1f} ms",
         ]
+        if step.model:
+            lines.append(f"- Model: `{step.model}`{' (fallback)' if step.fallback else ''}, "
+                         f"tokens in/out: {step.input_tokens}/{step.output_tokens}")
         if step.error:
             lines.append(f"- Error: {one_line(step.error)}")
         if step.detail:
