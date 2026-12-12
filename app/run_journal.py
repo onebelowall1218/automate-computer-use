@@ -1,141 +1,168 @@
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
 import logging
 from pathlib import Path
-import threading
+from time import perf_counter
 import uuid
-
 
 logger = logging.getLogger(__name__)
 
+LOG_ROOT = Path(__file__).resolve().parent.parent / "logs" / "runs"
+HISTORY_KINDS = {"execute", "wait", "human", "verify"}
+
 
 def utc_now():
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
-        "+00:00", "Z"
-    )
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _one_line(value):
-    if value is None:
-        return ""
-    return " ".join(str(value).split())
+def one_line(value):
+    return " ".join(str(value).split()) if value is not None else ""
 
 
-class RunJournal:
-    """Best-effort Markdown journal and screenshots for one decision run."""
+@dataclass
+class Step:
+    """One unit of work: a single model call, action execution or wait."""
 
-    def __init__(self, instruction, request_id=None, run_id=None, root=None):
-        self.run_id = run_id or uuid.uuid4().hex
+    number: int
+    kind: str
+    choice_id: str | None = None
+    label: str | None = None
+    confidence: float | None = None
+    status: str = "ok"
+    error: str | None = None
+    duration_ms: float = 0.0
+    screenshot: str | None = None
+    detail: str | None = None  # raw plan JSON or similar, written to the journal
+
+    def fail(self, error):
+        self.status, self.error = "failed", str(error)
+
+    def summary(self):
+        summary = {"step": self.number, "kind": self.kind, "choice_id": self.choice_id,
+                   "label": self.label, "status": self.status}
+        if self.error:
+            summary["error"] = self.error
+        return summary
+
+
+class Run:
+    """Numbers, times, logs and journals every step of one request."""
+
+    def __init__(self, instruction, request_id=None, root=None):
+        self.run_id = uuid.uuid4().hex
         self.request_id = request_id or "unknown"
-        self.started_at = utc_now()
-        project_root = Path(__file__).resolve().parent.parent
-        self.directory = Path(root) / self.run_id if root else (
-            project_root / "logs" / "runs" / self.run_id
+        self.steps: list[Step] = []
+        self.screenshot = None
+        self.directory = Path(root or LOG_ROOT) / self.run_id
+        self._started = perf_counter()
+        self._journal_ok = self._write(
+            "# Desktop Controller Run\n\n"
+            f"- Run ID: `{self.run_id}`\n"
+            f"- Request ID: `{self.request_id}`\n"
+            f"- Started (UTC): {utc_now()}\n\n"
+            f"## Instruction\n\n<pre>{escape(str(instruction))}</pre>\n",
+            mode="w",
         )
-        self.path = self.directory / "run.md"
-        self._lock = threading.Lock()
-        self._screenshots = {}
-        self._available = False
 
+    @contextmanager
+    def step(self, kind):
+        step = Step(number=len(self.steps) + 1, kind=kind, screenshot=self.screenshot)
+        started = perf_counter()
+        try:
+            yield step
+        except Exception as error:
+            step.fail(error)
+            raise
+        finally:
+            step.duration_ms = (perf_counter() - started) * 1000
+            self.steps.append(step)
+            self._record(step)
+
+    def save_screenshot(self, png):
+        """Save the desktop image that the next steps are decided on."""
+        filename = f"step-{len(self.steps) + 1:03d}.png"
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                "# Desktop Controller Run\n\n"
-                f"- Run ID: `{self.run_id}`\n"
-                f"- Request ID: `{self.request_id}`\n"
-                f"- Started (UTC): {self.started_at}\n\n"
-                "## Instruction\n\n"
-                f"<pre>{escape(str(instruction))}</pre>\n",
-                encoding="utf-8",
-            )
-            self._available = True
+            (self.directory / filename).write_bytes(png)
+            self.screenshot = filename
         except OSError as error:
-            logger.warning(
-                "journal_create_failed run_id=%s error_type=%s error=%s",
-                self.run_id,
-                type(error).__name__,
-                _one_line(error),
-            )
+            self._warn("journal_screenshot_failed", error)
 
-    def save_screenshot(self, step, image_bytes):
-        filename = "decision.png" if step is None else f"step-{step:03d}.png"
-        try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            (self.directory / filename).write_bytes(image_bytes)
-            with self._lock:
-                self._screenshots[step] = filename
-            return filename
-        except OSError as error:
-            logger.warning(
-                "journal_screenshot_failed run_id=%s step=%s error_type=%s error=%s",
-                self.run_id,
-                step,
-                type(error).__name__,
-                _one_line(error),
-            )
-            return None
+    def history(self):
+        """Executed actions, waits and human answers, as shown back to the model."""
+        return [step.summary() for step in self.steps if step.kind in HISTORY_KINDS]
 
-    def screenshot_link(self, step):
-        filename = self.screenshot_filename(step)
-        return f"![Decision screenshot]({filename})" if filename else "Screenshot unavailable."
+    def just_executed(self, choice_id):
+        """Whether the most recent action step already ran this choice, with no human answer since."""
+        for step in reversed(self.steps):
+            if step.kind == "execute":
+                return step.choice_id == choice_id and step.status in {"ok", "uncertain"}
+            if step.kind in {"human", "wait"}:
+                return False
+        return False
 
-    def screenshot_filename(self, step):
-        with self._lock:
-            return self._screenshots.get(step)
+    def pause(self, message=None):
+        self._write(f"\n## Paused: awaiting human\n\n- Timestamp (UTC): {utc_now()}\n"
+                    f"- Question: {one_line(message)}\n")
+        logger.info("run_paused request_id=%s run_id=%s steps=%s",
+                    self.request_id, self.run_id, len(self.steps))
 
-    def append_step(self, entry, decision_ms, step_ms, action_ms=None, wait_ms=None):
-        step = entry.get("step", "?")
-        choice_id = entry.get("choice_id") or "(none)"
-        choice_label = entry.get("choice_label") or "(unavailable)"
-        confidence = entry.get("confidence")
-        confidence = "(unavailable)" if confidence is None else confidence
-        follow_up = []
-        if action_ms is not None:
-            follow_up.append(f"Action time: {action_ms:.1f} ms")
-        if wait_ms is not None:
-            follow_up.append(f"Wait time: {wait_ms:.1f} ms")
-        if not follow_up:
-            follow_up.append("Action/wait time: n/a")
-
+    def finish(self, status, message=None):
+        duration_ms = (perf_counter() - self._started) * 1000
         lines = [
-            f"## Step {step}",
-            "",
+            "\n## Run complete\n",
             f"- Timestamp (UTC): {utc_now()}",
-            f"- Choice: `{_one_line(choice_id)}` — {_one_line(choice_label)}",
-            f"- Confidence: `{_one_line(confidence)}`",
-            f"- Outcome: `{_one_line(entry.get('status'))}`",
-            f"- Decision time: {decision_ms:.1f} ms",
-            f"- Step time: {step_ms:.1f} ms",
-            *[f"- {value}" for value in follow_up],
+            f"- Outcome: `{one_line(status)}`",
+            f"- Total duration: {duration_ms:.1f} ms",
         ]
-        if entry.get("error"):
-            lines.append(f"- Error: {_one_line(entry['error'])}")
-        lines.extend(["", self.screenshot_link(step), ""])
-        self._append("\n".join(lines))
-
-    def append_decision(self, entry, decision_ms):
-        self.append_step(entry, decision_ms, step_ms=decision_ms)
-
-    def finish(self, status, duration_ms):
-        self._append(
-            "\n## Run complete\n\n"
-            f"- Timestamp (UTC): {utc_now()}\n"
-            f"- Outcome: `{_one_line(status)}`\n"
-            f"- Total duration: {duration_ms:.1f} ms\n"
+        if message:
+            lines.append(f"- Message: {one_line(message)}")
+        self._write("\n".join(lines) + "\n")
+        logger.info(
+            "run_completed request_id=%s run_id=%s status=%s steps=%s duration_ms=%.1f",
+            self.request_id, self.run_id, status, len(self.steps), duration_ms,
         )
 
-    def _append(self, content):
-        if not self._available:
-            return
+    def _record(self, step):
+        logger.info(
+            "step_completed request_id=%s run_id=%s step=%s kind=%s choice_id=%s "
+            "status=%s duration_ms=%.1f",
+            self.request_id, self.run_id, step.number, step.kind, step.choice_id,
+            step.status, step.duration_ms,
+        )
+        confidence = "(unavailable)" if step.confidence is None else step.confidence
+        lines = [
+            f"\n## Step {step.number}: {step.kind}\n",
+            f"- Timestamp (UTC): {utc_now()}",
+            f"- Choice: `{one_line(step.choice_id) or '(none)'}` — "
+            f"{one_line(step.label) or '(unavailable)'}",
+            f"- Confidence: `{confidence}`",
+            f"- Status: `{step.status}`",
+            f"- Duration: {step.duration_ms:.1f} ms",
+        ]
+        if step.error:
+            lines.append(f"- Error: {one_line(step.error)}")
+        if step.detail:
+            lines.append(f"\n```json\n{step.detail}\n```")
+        lines.append(f"\n![Screenshot]({step.screenshot})" if step.screenshot else "")
+        self._write("\n".join(lines) + "\n")
+
+    def _write(self, content, mode="a"):
+        """Best-effort append; a journal failure must never fail a run."""
+        if mode == "a" and not self._journal_ok:
+            return False
         try:
-            with self._lock:
-                with self.path.open("a", encoding="utf-8", newline="\n") as journal:
-                    journal.write(content)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            with (self.directory / "run.md").open(mode, encoding="utf-8", newline="\n") as file:
+                file.write(content)
+            return True
         except OSError as error:
-            self._available = False
-            logger.warning(
-                "journal_append_failed run_id=%s error_type=%s error=%s",
-                self.run_id,
-                type(error).__name__,
-                _one_line(error),
-            )
+            self._journal_ok = False
+            self._warn("journal_write_failed", error)
+            return False
+
+    def _warn(self, event, error):
+        logger.warning("%s run_id=%s error_type=%s error=%s",
+                       event, self.run_id, type(error).__name__, one_line(error))

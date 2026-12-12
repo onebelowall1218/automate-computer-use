@@ -1,235 +1,124 @@
 import logging
-import time
-from time import perf_counter
 
-from app.action_executor import execute_action
-from app.decision_engine import decide
-from app.run_journal import RunJournal
-
+from app.decision_loop import run_decision
+from app.models import decider, planner_llm
+from app.plan_loop import run_plan
+from app.questions import APPROVE_OPTION, CONTINUE_OPTION
+from app.run_journal import Run
 
 logger = logging.getLogger(__name__)
 
-MAX_STEPS = 10
-WAIT_SECONDS = 2
+MAX_STEPS = 30
+LOOPS = {"decision": run_decision, "plan": run_plan}
+
+SESSIONS: dict[str, "AgentSession"] = {}
 
 
-def _choice_details(result, choice_id):
-    choice = next(
-        (item for item in result.get("choices", []) if item.get("id") == choice_id),
-        None,
-    )
-    return choice.get("label") if choice else None
+class UnknownRunError(LookupError):
+    pass
 
 
-def _record_step(
-    journal,
-    request_id,
-    entry,
-    choice_label,
-    decision_ms,
-    step_started,
-    action_ms=None,
-    wait_ms=None,
-):
-    step_ms = (perf_counter() - step_started) * 1000
-    journal_entry = dict(entry)
-    journal_entry["choice_label"] = choice_label
-    journal.append_step(
-        journal_entry,
-        decision_ms=decision_ms,
-        action_ms=action_ms,
-        wait_ms=wait_ms,
-        step_ms=step_ms,
-    )
-    logger.info(
-        "agent_step_completed request_id=%s run_id=%s step=%s choice_id=%s "
-        "choice_label=%r status=%s decision_ms=%.1f action_ms=%s wait_ms=%s "
-        "step_ms=%.1f screenshot=%s",
-        request_id or "unknown",
-        journal.run_id,
-        entry.get("step"),
-        entry.get("choice_id"),
-        choice_label,
-        entry.get("status"),
-        decision_ms,
-        f"{action_ms:.1f}" if action_ms is not None else "n/a",
-        f"{wait_ms:.1f}" if wait_ms is not None else "n/a",
-        step_ms,
-        journal.screenshot_filename(entry.get("step")) or "unavailable",
-    )
+class NotAwaitingHumanError(ValueError):
+    pass
 
 
-def run_agent(hwnd: int, instruction: str, request_id=None):
-    history = []
-    journal = RunJournal(instruction, request_id=request_id)
-    run_started = perf_counter()
-    run_status = "failed"
-    logger.info(
-        "agent_run_started request_id=%s run_id=%s hwnd=%s",
-        request_id or "unknown",
-        journal.run_id,
-        hwnd,
-    )
+class AgentSession:
+    """One agent run that can pause for a human answer and resume from where it stopped."""
 
-    try:
-        for step in range(1, MAX_STEPS + 1):
-            step_started = perf_counter()
-            logger.info(
-                "agent_step_started request_id=%s run_id=%s step=%s",
-                request_id or "unknown",
-                journal.run_id,
-                step,
-            )
+    def __init__(self, instruction, request_id=None, mode="decision", llm=None, decision_model=None):
+        self.instruction = instruction
+        self.mode = mode
+        self.llm = llm or (planner_llm() if mode == "plan" else None)
+        self.decider = decision_model or (decider() if mode == "decision" else None)
+        self.run = Run(instruction, request_id)
+        self.status = "running"
+        self.message = None
+        self.question = None
+        self.pinned_window_id = None
+        self.approved = set()
+        self.blocked = None
+        self.approval_message = None
+        self.progress = []
+        self.touched = []
+        self.pending_plan = None
+        self.checks = []
+        self.stuck_retried = False
+        self.reviewed = False
+        self.cancel_requested = False
+        self.observed = []
+        self.replans = 0
 
-            decision_started = perf_counter()
-            try:
-                result = decide(
-                    hwnd=hwnd,
-                    instruction=instruction,
-                    history=history,
-                    journal=journal,
-                    step=step,
-                )
-            except Exception as error:
-                decision_ms = (perf_counter() - decision_started) * 1000
-                failed_entry = {
-                    "step": step,
-                    "choice_id": None,
-                    "status": "decision_failed",
-                    "error": str(error),
-                }
-                _record_step(
-                    journal, request_id, failed_entry, None, decision_ms, step_started
-                )
-                raise
-            decision_ms = (perf_counter() - decision_started) * 1000
+    @property
+    def run_id(self):
+        return self.run.run_id
 
-            try:
-                answer = result["decision"]["answers"]["next_action"]
-                choice_id = answer.get("choice")
-                confidence = answer.get("confidence")
-            except (KeyError, TypeError) as error:
-                failed_entry = {
-                    "step": step,
-                    "choice_id": None,
-                    "status": "decision_failed",
-                    "error": str(error),
-                }
-                _record_step(
-                    journal, request_id, failed_entry, None, decision_ms, step_started
-                )
-                raise
+    def advance(self):
+        """Run the loop until the task ends or a human is needed."""
+        self.status, self.message, self.question = "running", None, None
+        outcome = {"status": "failed"}
+        try:
+            outcome = LOOPS[self.mode](self, MAX_STEPS)
+        finally:
+            self.status = outcome["status"]
+            self.message = outcome.get("message")
+            self.question = outcome.get("question")
+            if self.status == "awaiting_human":
+                self.run.pause(self.message)
+            else:
+                self.run.finish(self.status, self.message)
+        return self
 
-            choice_label = _choice_details(result, choice_id)
-            entry = {
-                "step": step,
-                "choice_id": choice_id,
-                "confidence": confidence,
-            }
+    def cancel(self):
+        """Ask a running loop to stop at its next step boundary."""
+        self.cancel_requested = True
 
-            logger.info(
-                "agent_decision_selected request_id=%s run_id=%s step=%s "
-                "choice_id=%s choice_label=%s confidence=%s",
-                request_id or "unknown",
-                journal.run_id,
-                step,
-                choice_id,
-                choice_label or "(unavailable)",
-                confidence,
-            )
+    def respond(self, choice_id=None, text=None):
+        if self.status != "awaiting_human":
+            raise NotAwaitingHumanError("This run is not waiting for a human answer.")
 
-            if not choice_id:
-                entry["status"] = "invalid_decision"
-                history.append(entry)
-                _record_step(
-                    journal, request_id, entry, choice_label, decision_ms, step_started
-                )
-                run_status = "error"
-                return {
-                    "status": "error",
-                    "reason": "d3 returned no choice",
-                    "history": history,
-                }
+        options = {option["id"]: option["label"] for option in self.question["options"]}
+        with self.run.step("human") as step:
+            step.choice_id = choice_id
+            step.label = " - ".join(filter(None, [options.get(choice_id), text]))
+        self.progress.append(f"human answered: {step.label}")
 
-            if choice_id == "system_complete":
-                entry["status"] = "completed"
-                history.append(entry)
-                _record_step(
-                    journal, request_id, entry, choice_label, decision_ms, step_started
-                )
-                run_status = "completed"
-                return {"status": "completed", "history": history}
+        if choice_id == "stop":
+            self.status, self.message, self.question = "cancelled", None, None
+            self.run.finish(self.status)
+            return self
+        if choice_id == APPROVE_OPTION["id"]:
+            self.approved.add(self.blocked)
+        elif choice_id in options and choice_id != CONTINUE_OPTION["id"]:
+            self.pinned_window_id = choice_id
+        return self.advance()
 
-            if choice_id == "system_wait":
-                entry["status"] = "waiting"
-                wait_started = perf_counter()
-                time.sleep(WAIT_SECONDS)
-                wait_ms = (perf_counter() - wait_started) * 1000
-                history.append(entry)
-                _record_step(
-                    journal,
-                    request_id,
-                    entry,
-                    choice_label,
-                    decision_ms,
-                    step_started,
-                    wait_ms=wait_ms,
-                )
-                continue
+    def summary(self):
+        return {"run_id": self.run_id, "instruction": self.instruction,
+                "status": self.status, "question": self.question}
 
-            if choice_id == "system_human":
-                entry["status"] = "awaiting_human"
-                history.append(entry)
-                _record_step(
-                    journal, request_id, entry, choice_label, decision_ms, step_started
-                )
-                run_status = "awaiting_human"
-                return {
-                    "status": "awaiting_human",
-                    "message": "Human intervention is required.",
-                    "history": history,
-                }
+    def to_response(self):
+        response = {**self.summary(), "history": self.run.history()}
+        if self.message:
+            response["message"] = self.message
+        return response
 
-            action_started = perf_counter()
-            try:
-                execution = execute_action(
-                    hwnd,
-                    choice_id,
-                    request_id=request_id,
-                    run_id=journal.run_id,
-                    step=step,
-                )
-                entry["status"] = "executed"
-                entry["execution"] = execution
-            except Exception as error:
-                entry["status"] = "execution_failed"
-                entry["error"] = str(error)
-            action_ms = (perf_counter() - action_started) * 1000
 
-            history.append(entry)
-            _record_step(
-                journal,
-                request_id,
-                entry,
-                choice_label,
-                decision_ms,
-                step_started,
-                action_ms=action_ms,
-            )
+def start_agent(instruction, request_id=None, mode="decision", llm=None):
+    session = AgentSession(instruction, request_id, mode, llm)
+    SESSIONS[session.run_id] = session
+    return session.advance().to_response()
 
-        run_status = "max_steps_reached"
-        return {
-            "status": "max_steps_reached",
-            "message": "The agent reached its step limit.",
-            "history": history,
-        }
-    finally:
-        duration_ms = (perf_counter() - run_started) * 1000
-        journal.finish(run_status, duration_ms)
-        logger.info(
-            "agent_run_completed request_id=%s run_id=%s status=%s duration_ms=%.1f",
-            request_id or "unknown",
-            journal.run_id,
-            run_status,
-            duration_ms,
-        )
+
+def resume_agent(run_id, choice_id=None, text=None):
+    return get_session(run_id).respond(choice_id, text).to_response()
+
+
+def get_session(run_id):
+    if run_id not in SESSIONS:
+        raise UnknownRunError("Run not found.")
+    return SESSIONS[run_id]
+
+
+def list_sessions():
+    sessions = [session.summary() for session in SESSIONS.values()]
+    return sorted(sessions, key=lambda item: item["status"] != "awaiting_human")

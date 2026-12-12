@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html>
+<head><title>Eval Links Page</title></head>
+<body>
+  <h1>Videos</h1>
+  <input aria-label="Search box" oninput="document.title='Typed: ' + this.value">
+  <label><input type="checkbox" onchange="document.title = this.checked ? 'Subscribed: yes' : 'Subscribed: no'"> Subscribe</label>
+  <ul>
+    <li><a href="?video=first" onclick="document.title='Playing first'; return false;">First video</a></li>
+    <li><a href="?video=second" onclick="document.title='Playing second'; return false;">Second video</a></li>
+    <li><a href="?video=third" onclick="document.title='Playing third'; return false;">Third video</a></li>
+  </ul>
+</body>
+</html>

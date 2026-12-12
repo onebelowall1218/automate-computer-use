@@ -1,162 +1,236 @@
-import base64
+from dataclasses import dataclass, field
+from functools import partial
 import json
 import logging
 
-import mss
-import mss.tools
-import requests
-
-from app.control_discovery import get_window_controls
-from app.decision_space import build_decision_space
-
+from app.decision_space import build_action_choices, launch_choices, system_choices, text_choices
+from app.screen import capture_png, encode_for_model
+from app.observation import observe, snapshot_controls
+from app.windows import get_open_windows, public_window
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/v1/systemone"
-MODEL = "d3:2b"
+SYSTEM_CHOICE_COUNT = len(system_choices())
+SYSTEM_IDS = {choice["id"] for choice in system_choices()}
+GROUP_PREVIEW_LABELS = 10
+GROUP_LABEL_CHARS = 60
+CONTROL_FIELDS = ("id", "name", "control_type", "class_name", "automation_id", "visible", "enabled", "rectangle", "supported_patterns")
+
+NO_WINDOWS_MESSAGE = "No visible application windows were found. Open the target application and resubmit the instruction."
+INSPECT_FAILED_MESSAGE = "I could not inspect the visible application windows. Check UI Automation access and resubmit the instruction."
+CLARIFICATION_MESSAGE = ("I need clarification before continuing. Please identify the target window by title or window_id, "
+                         "or clarify the instruction, then resubmit it.")
+INVALID_CHOICE_MESSAGE = "The decision model returned a choice that is not available. No action was executed."
 
 
-def capture_screen_base64(journal=None, step=None):
-    """Capture the primary monitor and return a Base64 PNG."""
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        screenshot = sct.grab(monitor)
-        image_bytes = mss.tools.to_png(
-            screenshot.rgb,
-            screenshot.size
-        )
+@dataclass
+class Decision:
+    status: str = "decided"  # decided | awaiting_human | invalid_decision
+    choice_id: str | None = None
+    confidence: float | None = None
+    message: str | None = None
+    window: dict | None = None  # internal window record, includes the native handle
+    windows: list = field(default_factory=list)  # public view of every visible window
+    choices: list = field(default_factory=list)
+    text: str | None = None  # what to type, for a choice that requires input
 
-    if journal is not None:
-        journal.save_screenshot(step, image_bytes)
+    @property
+    def choice(self):
+        return next((c for c in self.choices if c["id"] == self.choice_id), None)
 
-    return base64.b64encode(image_bytes).decode("utf-8")
-
-
-def _stage_start(stage, run_id, step):
-    logger.info(
-        "decision_stage_started run_id=%s step=%s stage=%s",
-        run_id,
-        step,
-        stage,
-    )
-
-
-def _stage_failed(stage, run_id, step, error):
-    logger.warning(
-        "decision_stage_failed run_id=%s step=%s stage=%s error_type=%s error=%s",
-        run_id,
-        step,
-        stage,
-        type(error).__name__,
-        " ".join(str(error).split()),
-    )
-
-
-def decide(hwnd: int, instruction: str, history=None, journal=None, step=None):
-    history = history or []
-    run_id = journal.run_id if journal else "standalone"
-
-    # 1. Discover controls in the target window
-    _stage_start("control_discovery", run_id, step)
-    try:
-        discovery = get_window_controls(hwnd)
-    except Exception as error:
-        _stage_failed("control_discovery", run_id, step, error)
-        raise
-    if discovery.get("error"):
-        error = ValueError(discovery["error"])
-        _stage_failed("control_discovery", run_id, step, error)
-        raise error
-    logger.info(
-        "decision_stage_completed run_id=%s step=%s stage=control_discovery controls=%s",
-        run_id,
-        step,
-        discovery.get("total_discovered", 0),
-    )
-
-    # 2. Generate possible decisions
-    _stage_start("decision_space", run_id, step)
-    try:
-        decision_space = build_decision_space(discovery["controls"])
-    except Exception as error:
-        _stage_failed("decision_space", run_id, step, error)
-        raise
-    choices = decision_space["choices"]
-    logger.info(
-        "decision_stage_completed run_id=%s step=%s stage=decision_space choices=%s",
-        run_id,
-        step,
-        len(choices),
-    )
-
-    # 3. Convert choices into d3 criteria
-    criteria = {
-        choice["id"]: choice["label"]
-        for choice in choices
-    }
-
-    # 4. Capture the screen
-    _stage_start("screenshot_capture", run_id, step)
-    try:
-        screenshot = capture_screen_base64(journal=journal, step=step)
-    except Exception as error:
-        _stage_failed("screenshot_capture", run_id, step, error)
-        raise
-    logger.info(
-        "decision_stage_completed run_id=%s step=%s stage=screenshot_capture",
-        run_id,
-        step,
-    )
-
-    # 5. Construct the d3 request
-    payload = {
-        "model": MODEL,
-        "state": (
-            f"User instruction: {instruction}\n"
-            f"Target application: {discovery['window']}\n"
-            f"Previous actions and observations:\n"
-            f"{json.dumps(history, ensure_ascii=False)}\n"
-            "Choose the most appropriate next action."
-        ),
-        "images": [screenshot],
-        "questions": {
-            "next_action": {
-                "type": "choice",
-                "instructions": (
-                    "Choose exactly one action from the available choices. "
-                    "Choose system_wait if no useful action is currently "
-                    "appropriate. Choose system_human if the task is "
-                    "unclear or requires human intervention."
-                ),
-                "criteria": criteria
-            }
+    def to_response(self, instruction):
+        response = {
+            "instruction": instruction,
+            "status": self.status,
+            "windows": self.windows,
+            "total_choices": len(self.choices),
+            "choices": self.choices,
+            "decision": {"answers": {"next_action": {
+                "choice": self.choice_id,
+                "confidence": self.confidence,
+            }}},
         }
-    }
+        if self.text is not None:
+            response["text"] = self.text
+        if self.message:
+            response["message"] = self.message
+        if self.status == "awaiting_human":
+            response["candidates"] = self.windows
+        return response
 
-    # 6. Ask d3 to make a decision
-    _stage_start("model_request", run_id, step)
+
+def decide(instruction, history, run, model, pinned_window_id=None) -> Decision:
+    """Pick a window (or use the human's pick), then an action in it; one step per model call."""
+    png = capture_png()
+    run.save_screenshot(png)
+    image = encode_for_model(png)
+    ask = partial(ask_choice, run, model, image)
+
     try:
-        response = requests.post(
-            OLLAMA_URL,
-            json=payload,
-            timeout=120
-        )
-        response.raise_for_status()
-        decision = response.json()
+        windows = get_open_windows()
     except Exception as error:
-        _stage_failed("model_request", run_id, step, error)
-        raise
-    logger.info(
-        "decision_stage_completed run_id=%s step=%s stage=model_request",
-        run_id,
-        step,
-    )
+        logger.warning("window_discovery_failed run_id=%s error=%s", run.run_id, error)
+        return Decision(status="awaiting_human", message=INSPECT_FAILED_MESSAGE)
+    if not windows:
+        return Decision(status="awaiting_human", message=NO_WINDOWS_MESSAGE)
+    public_windows = [public_window(window) for window in windows]
 
-    # 7. Return the decision without executing anything
-    return {
-        "window": discovery["window"],
+    window = next((w for w in windows if w["window_id"] == pinned_window_id), None)
+    if window:
+        choice_id, confidence = f"window_{pinned_window_id}", None
+    else:
+        launches = launch_choices(instruction)
+        window, choice_id, confidence = _select_window(ask, instruction, windows, history, launches)
+        if any(c["id"] == choice_id for c in launches):
+            return Decision(choice_id=choice_id, confidence=confidence, windows=public_windows, choices=launches)
+    if choice_id == "system_human":
+        return Decision("awaiting_human", choice_id, confidence, CLARIFICATION_MESSAGE, windows=public_windows)
+    if window is None:
+        raise ValueError("The window selection model returned an unknown window.")
+
+    try:
+        controls = snapshot_controls(observe(window["handle"]))
+    except Exception as error:
+        raise ValueError(f"The selected window can no longer be inspected: {error}")
+
+    actions = build_action_choices(controls, window["window_id"], window["title"])
+    window_view = public_window(window)
+    early_choice = None
+    limit = model.max_choices - SYSTEM_CHOICE_COUNT
+    if len(actions) > limit:  # only complex windows are routed through action groups first
+        actions, early_choice = _narrow_actions(ask, instruction, window_view, actions, history, limit)
+
+    if early_choice:
+        choice_id, confidence = early_choice
+        choices = system_choices() if choice_id in SYSTEM_IDS else []
+    else:
+        choices = actions + system_choices()
+        choice_id, confidence = _select_action(ask, instruction, window_view, controls, actions, history)
+
+    decision = Decision(choice_id=choice_id, confidence=confidence, window=window, windows=public_windows, choices=choices)
+    if decision.choice is None:
+        decision.status, decision.message = "invalid_decision", INVALID_CHOICE_MESSAGE
+    elif choice_id == "system_human":
+        decision.status, decision.message = "awaiting_human", CLARIFICATION_MESSAGE
+    elif decision.choice["requires_input"]:
+        decision.text = _select_text(ask, instruction, decision.choice, history, model.max_choices - 1)
+        if decision.text is None:
+            decision.status, decision.message = "awaiting_human", CLARIFICATION_MESSAGE
+    return decision
+
+
+def ask_choice(run, model, image, kind, state, instructions, criteria):
+    """Ask the decision model one single-choice question as a recorded step; return (choice, confidence)."""
+    with run.step(kind) as step:
+        answer = model.choose(state, [image], instructions, criteria)
+        step.choice_id, step.confidence, step.label = answer.choice, answer.confidence, criteria[answer.choice]
+        if answer.probabilities:
+            top = sorted(answer.probabilities.items(), key=lambda item: -item[1])[:3]
+            step.detail = json.dumps({key: round(value, 3) for key, value in top}, indent=2)
+    return answer.choice, answer.confidence
+
+
+def _select_window(ask, instruction, windows, history, launches):
+    criteria = {f"window_{w['window_id']}": f"{w['title'] or 'Untitled window'} ({w['class_name'] or 'unknown class'}, {w['window_id']})"
+                for w in windows}
+    criteria |= {c["id"]: c["label"] for c in launches}
+    criteria["system_human"] = "Ask the user which window to use"
+    state = {
         "instruction": instruction,
-        "total_choices": len(choices),
-        "choices": choices,
-        "decision": decision
+        "visible_windows": [public_window(w) for w in windows],
+        "previous_actions_and_observations": history,
+        "selection_guidance": ("Choose the single window that best matches the instruction, using the screenshot and window titles. "
+                               "If the app or page the instruction needs is not open, choose the option that opens it. "
+                               "If no unique target can be identified, choose system_human. Never invent a window identifier."),
     }
+    instructions = "Choose one window, an option that opens the missing app or page, or system_human if the target is ambiguous."
+    choice, confidence = ask("window_selection", state, instructions, criteria)
+    window = next((w for w in windows if f"window_{w['window_id']}" == choice), None)
+    return window, choice, confidence
+
+
+def _select_text(ask, instruction, choice, history, limit):
+    """Pick the text to type from phrases of the instruction; None when the model asks a human."""
+    texts = text_choices(instruction, limit)
+    criteria = {key: f'Type "{text}"' for key, text in texts.items()} | {"system_human": "Ask the user what to type"}
+    state = {"instruction": instruction, "action": choice["label"], "previous_actions_and_observations": history,
+             "selection_guidance": "Choose exactly the text the instruction asks to type, nothing more. Choose system_human if it is not there."}
+    choice_id, _ = ask("text_selection", state, "Choose the text to type into the field.", criteria)
+    return texts.get(choice_id)
+
+
+def _narrow_actions(ask, instruction, window_view, actions, history, limit):
+    """Route through groups of actions until one group fits the model's choice limit.
+
+    Returns (actions, None), or (None, (choice_id, confidence)) when the model
+    picked a system choice or an invalid group.
+    """
+    node = _group_choices(actions, limit)
+    while "groups" in node:
+        criteria = {f"action_group_{index}": _describe_group(group) for index, group in enumerate(node["groups"])}
+        criteria.update({c["id"]: c["label"] for c in system_choices()})
+        state = {
+            "instruction": instruction,
+            "selected_window": window_view,
+            "previous_actions_and_observations": history,
+            "selection_guidance": "Choose the group containing actions most relevant to the instruction. Choose a system option only when appropriate.",
+        }
+        instructions = "Choose the action group most likely to contain the needed action, or choose a system option."
+        choice, confidence = ask("action_routing", state, instructions, criteria)
+        index = _group_index(choice, len(node["groups"]))
+        if index is None:
+            return None, (choice, confidence)
+        node = node["groups"][index]
+    return node["actions"], None
+
+
+def _select_action(ask, instruction, window_view, controls, actions, history):
+    action_ids = {action["control_id"] for action in actions}
+    relevant = [{key: c[key] for key in CONTROL_FIELDS if key in c} for c in controls if c["id"] in action_ids]
+    state = {
+        "instruction": instruction,
+        "selected_window_and_controls": [{**window_view, "controls": relevant, "controls_available": True}],
+        "previous_actions_and_observations": history,
+        "selection_guidance": (
+            "Use the desktop screenshot and the selected window's available controls. "
+            "Choose only an available action for this window. Use system_wait if the "
+            "desktop is changing, system_human if the task cannot be completed safely, "
+            "and system_complete only when the instruction is already complete. "
+            "Never invent a choice."
+        ),
+    }
+    criteria = {c["id"]: c["label"] for c in actions + system_choices()}
+    instructions = "Choose exactly one generated action or system choice."
+    return ask("action_selection", state, instructions, criteria)
+
+
+def _group_choices(actions, limit):
+    """Build a tree of groups whose branching factor fits the model limit."""
+    level = [{"actions": actions[i:i + limit]} for i in range(0, len(actions), limit)]
+    while len(level) > 1:
+        level = [{"groups": level[i:i + limit]} for i in range(0, len(level), limit)]
+    return level[0] if level else {"actions": []}
+
+
+def _flatten_group(node):
+    if "actions" in node:
+        return node["actions"]
+    return [action for child in node["groups"] for action in _flatten_group(child)]
+
+
+def _describe_group(node):
+    actions = _flatten_group(node)
+    labels = [action["label"][:GROUP_LABEL_CHARS] for action in actions[:GROUP_PREVIEW_LABELS]]
+    more = f" | +{len(actions) - len(labels)} more" if len(actions) > len(labels) else ""
+    return f"{len(actions)} actions: " + " | ".join(labels) + more
+
+
+def _group_index(choice, group_count):
+    prefix = "action_group_"
+    if not (isinstance(choice, str) and choice.startswith(prefix)):
+        return None
+    try:
+        index = int(choice.removeprefix(prefix))
+    except ValueError:
+        return None
+    return index if 0 <= index < group_count else None

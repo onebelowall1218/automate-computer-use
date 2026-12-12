@@ -1,70 +1,93 @@
 import logging
-import uuid
+from typing import Literal
 from time import perf_counter
+import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel
-import mss
-import mss.tools
+from pydantic import BaseModel, model_validator
 import requests
 
-from app.action_executor import execute_action
-from app.agent import run_agent
-from app.control_discovery import (
+from app.action_executor import (
+    NeedsApprovalError,
+    StaleExecutionError,
+    WindowNotFoundError,
+    execute_action,
+)
+from app.agent import (
+    NotAwaitingHumanError,
+    UnknownRunError,
+    get_session,
+    list_sessions,
+    resume_agent,
+    start_agent,
+)
+from app.decision_engine import decide
+from app.decision_space import build_action_choices, system_choices
+from app.logging_config import configure_logging
+from app.models import ModelError, decider
+from app.observation import observe, snapshot_controls
+from app.run_journal import Run
+from app.screen import capture_png
+from app.windows import (
     get_active_window_controls,
     get_open_windows,
     get_window_controls,
+    public_control_snapshot,
+    public_window,
+    resolve_window_id,
 )
-from app.decision_engine import decide
-from app.decision_space import build_decision_space
-from app.logging_config import configure_logging
-from app.run_journal import RunJournal
-
 
 configure_logging()
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Desktop Controller")
 
 
+class DecisionRequest(BaseModel):
+    instruction: str
+
+
+class AgentRunRequest(DecisionRequest):
+    mode: Literal["plan", "decision"] = "decision"
+
+
+class AnswerRequest(BaseModel):
+    choice_id: str | None = None
+    text: str | None = None
+
+    @model_validator(mode="after")
+    def require_an_answer(self):
+        if not (self.choice_id or (self.text and self.text.strip())):
+            raise ValueError("Provide a choice_id or text.")
+        return self
+
+
+class ExecuteRequest(BaseModel):
+    window_id: str
+    choice_id: str
+    approved: bool = False
+    text: str | None = None
+
+
 @app.middleware("http")
 async def log_request(request: Request, call_next):
-    request_id = uuid.uuid4().hex
-    request.state.request_id = request_id
+    request.state.request_id = request_id = uuid.uuid4().hex
     started = perf_counter()
-    status_code = 500
-    error = None
-
     try:
         response = await call_next(request)
-        status_code = response.status_code
-        return response
-    except Exception as exception:
-        error = exception
+    except Exception as error:
+        logger.error(
+            "request_failed request_id=%s method=%s path=%s duration_ms=%.1f error_type=%s error=%s",
+            request_id, request.method, request.url.path, (perf_counter() - started) * 1000,
+            type(error).__name__, " ".join(str(error).split()),
+        )
         raise
-    finally:
-        duration_ms = (perf_counter() - started) * 1000
-        if error is None:
-            logger.info(
-                "request_completed request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
-                request_id,
-                request.method,
-                request.url.path,
-                status_code,
-                duration_ms,
-            )
-        else:
-            logger.error(
-                "request_failed request_id=%s method=%s path=%s status=%s "
-                "duration_ms=%.1f error_type=%s error=%s",
-                request_id,
-                request.method,
-                request.url.path,
-                status_code,
-                duration_ms,
-                type(error).__name__,
-                " ".join(str(error).split()),
-            )
+    logger.info(
+        "request_completed request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+        request_id, request.method, request.url.path, response.status_code,
+        (perf_counter() - started) * 1000,
+    )
+    return response
 
 
 @app.get("/health")
@@ -73,191 +96,76 @@ def health():
 
 
 @app.get("/screen")
-def capture_screen():
+def screen():
     try:
-        with mss.mss() as sct:
-            monitor = sct.monitors[1]
-            screenshot = sct.grab(monitor)
-            image = mss.tools.to_png(screenshot.rgb, screenshot.size)
-            return Response(content=image, media_type="image/png")
+        return Response(content=capture_png(), media_type="image/png")
     except Exception as error:
         raise HTTPException(status_code=500, detail=str(error))
 
 
 @app.get("/controls")
-def get_controls():
-    return get_active_window_controls()
+def active_window_controls():
+    return public_control_snapshot(get_active_window_controls())
 
 
 @app.get("/windows")
 def list_windows():
-    return {"windows": get_open_windows()}
+    return {"windows": [public_window(window) for window in get_open_windows()]}
 
 
-@app.get("/windows/{hwnd}/controls")
-def capture_window_controls(hwnd: int):
-    return get_window_controls(hwnd)
+@app.get("/windows/{window_id}/controls")
+def window_controls(window_id: str):
+    window = _require_window(window_id)
+    discovery = get_window_controls(window["handle"])
+    if discovery.get("error") == "Window not found":
+        raise HTTPException(status_code=404, detail="Window not found")
+    return public_control_snapshot({**discovery, "window_id": window_id})
 
 
-@app.get("/windows/{hwnd}/decision-space")
-def get_decision_space(hwnd: int, request: Request):
-    request_id = request.state.request_id
-    logger.info(
-        "decision_space_endpoint_stage_started request_id=%s hwnd=%s stage=control_discovery",
-        request_id,
-        hwnd,
-    )
-    discovery = get_window_controls(hwnd)
+@app.get("/windows/{window_id}/decision-space")
+def decision_space(window_id: str):
+    window = _require_window(window_id)
+    try:
+        controls = snapshot_controls(observe(window["handle"]))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=f"Window cannot be inspected: {error}")
 
-    if discovery.get("error"):
-        logger.warning(
-            "decision_space_endpoint_stage_failed request_id=%s hwnd=%s "
-            "stage=control_discovery error=%s",
-            request_id,
-            hwnd,
-            " ".join(str(discovery["error"]).split()),
-        )
-        raise HTTPException(status_code=400, detail=discovery["error"])
-
-    logger.info(
-        "decision_space_endpoint_stage_completed request_id=%s hwnd=%s stage=control_discovery",
-        request_id,
-        hwnd,
-    )
-    logger.info(
-        "decision_space_endpoint_stage_started request_id=%s hwnd=%s stage=decision_space_build",
-        request_id,
-        hwnd,
-    )
-    decision_space = build_decision_space(discovery["controls"])
-    logger.info(
-        "decision_space_endpoint_stage_completed request_id=%s hwnd=%s "
-        "stage=decision_space_build choices=%s",
-        request_id,
-        hwnd,
-        decision_space["total_choices"],
-    )
+    choices = build_action_choices(controls, window_id, window["title"])
+    choices += system_choices()
     return {
-        "window": discovery["window"],
-        "handle": hwnd,
-        **decision_space,
+        "window_id": window_id,
+        "window": window["title"],
+        "total_choices": len(choices),
+        "choices": choices,
     }
-
-
-class DecisionRequest(BaseModel):
-    hwnd: int
-    instruction: str
-
-
-def _decision_journal_entry(result):
-    decision = result.get("decision")
-    if not isinstance(decision, dict):
-        decision = {}
-    answers = decision.get("answers")
-    if not isinstance(answers, dict):
-        answers = {}
-    answer = answers.get("next_action")
-    if not isinstance(answer, dict):
-        answer = {}
-    choice_id = answer.get("choice")
-    choices = result.get("choices")
-    if not isinstance(choices, list):
-        choices = []
-    choice = next(
-        (item for item in choices if item.get("id") == choice_id),
-        None,
-    )
-    return {
-        "step": 1,
-        "choice_id": choice_id,
-        "choice_label": choice.get("label") if choice else None,
-        "confidence": answer.get("confidence"),
-        "status": "decision_returned" if choice_id else "invalid_decision",
-    }
-
-
-def _record_decision_failure(journal, error, decision_ms):
-    journal.append_decision(
-        {
-            "step": 1,
-            "choice_id": None,
-            "status": "decision_failed",
-            "error": str(error),
-        },
-        decision_ms,
-    )
 
 
 @app.post("/decide")
 def make_decision(request: DecisionRequest, http_request: Request):
-    journal = RunJournal(
-        request.instruction,
-        request_id=http_request.state.request_id,
-    )
-    started = perf_counter()
-    journal_written = False
+    run = Run(request.instruction, http_request.state.request_id)
     status = "failed"
-
     try:
-        result = decide(
-            hwnd=request.hwnd,
-            instruction=request.instruction,
-            journal=journal,
-            step=1,
-        )
-        decision_ms = (perf_counter() - started) * 1000
-        entry = _decision_journal_entry(result)
-        journal.append_decision(entry, decision_ms)
-        journal_written = True
-        status = entry["status"]
-        logger.info(
-            "decision_selected request_id=%s run_id=%s choice_id=%s choice_label=%s "
-            "confidence=%s status=%s duration_ms=%.1f screenshot=%s",
-            http_request.state.request_id,
-            journal.run_id,
-            entry.get("choice_id"),
-            entry.get("choice_label") or "(unavailable)",
-            entry.get("confidence"),
-            status,
-            decision_ms,
-            journal.screenshot_filename(entry["step"]) or "unavailable",
-        )
-        return result
+        decision = decide(request.instruction, [], run, decider())
+        status = decision.status
+        return decision.to_response(request.instruction)
     except ValueError as error:
-        if not journal_written:
-            _record_decision_failure(journal, error, (perf_counter() - started) * 1000)
-            journal_written = True
         raise HTTPException(status_code=400, detail=str(error))
-    except requests.RequestException as error:
-        if not journal_written:
-            _record_decision_failure(journal, error, (perf_counter() - started) * 1000)
-            journal_written = True
-        raise HTTPException(
-            status_code=502,
-            detail=f"d3 request failed: {str(error)}",
-        )
-    except Exception as error:
-        if not journal_written:
-            _record_decision_failure(journal, error, (perf_counter() - started) * 1000)
-            journal_written = True
-        raise
+    except (ModelError, requests.RequestException) as error:
+        raise HTTPException(status_code=502, detail=f"decision model failed: {error}")
     finally:
-        journal.finish(status, (perf_counter() - started) * 1000)
-
-
-class ExecuteRequest(BaseModel):
-    hwnd: int
-    choice_id: str
+        run.finish(status)
 
 
 @app.post("/execute")
-def run_action(request: ExecuteRequest, http_request: Request):
+def execute(request: ExecuteRequest):
     try:
-        return execute_action(
-            hwnd=request.hwnd,
-            choice_id=request.choice_id,
-            request_id=http_request.state.request_id,
-        )
+        return execute_action(request.window_id, request.choice_id, approved=request.approved, text=request.text)
+    except WindowNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    except StaleExecutionError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    except NeedsApprovalError as error:
+        raise HTTPException(status_code=403, detail=f"Needs approval: {error}")
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:
@@ -265,14 +173,40 @@ def run_action(request: ExecuteRequest, http_request: Request):
 
 
 @app.post("/agent/run")
-def start_agent(request: DecisionRequest, http_request: Request):
+def run_agent(request: AgentRunRequest, http_request: Request):
+    return _agent_call(start_agent, request.instruction, http_request.state.request_id, request.mode)
+
+
+@app.post("/agent/runs/{run_id}/respond")
+def respond_to_agent(run_id: str, answer: AnswerRequest):
+    return _agent_call(resume_agent, run_id, answer.choice_id, answer.text)
+
+
+@app.get("/agent/runs")
+def agent_runs():
+    return {"runs": list_sessions()}
+
+
+@app.get("/agent/runs/{run_id}")
+def agent_run(run_id: str):
+    return _agent_call(lambda: get_session(run_id).to_response())
+
+
+def _agent_call(function, *args):
     try:
-        return run_agent(
-            hwnd=request.hwnd,
-            instruction=request.instruction,
-            request_id=http_request.state.request_id,
-        )
+        return function(*args)
+    except UnknownRunError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    except NotAwaitingHumanError as error:
+        raise HTTPException(status_code=409, detail=str(error))
     except requests.RequestException as error:
         raise HTTPException(status_code=502, detail=str(error))
     except Exception as error:
         raise HTTPException(status_code=500, detail=str(error))
+
+
+def _require_window(window_id):
+    window = resolve_window_id(window_id)
+    if window is None:
+        raise HTTPException(status_code=404, detail="Window not found")
+    return window

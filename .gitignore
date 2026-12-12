@@ -2,3 +2,6 @@ env/
 __pycache__/
 docs/
 logs/runs/
+evals/results/
+.env
+.vscode/

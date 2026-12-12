@@ -1,0 +1,7 @@
+fastapi==0.168.0
+uvicorn==0.56.0
+pywinauto==0.6.9
+mss==10.2.0
+pillow==13.0.0
+pydantic==2.14.4
+requests==2.34.2
