@@ -92,7 +92,7 @@ class ApiTests(unittest.TestCase):
         resumed = {"run_id": "abc", "status": "completed", "history": []}
         with patch.object(main, "resume_agent", return_value=resumed) as resume:
             body = self.client.post("/agent/runs/abc/respond", json={"choice_id": "win_a"}).json()
-        resume.assert_called_once_with("abc", "win_a", None)
+        resume.assert_called_once_with("abc", "win_a", None, False)
         self.assertEqual(body["status"], "completed")
 
         with patch.object(main, "list_sessions", return_value=[{"run_id": "abc"}]):

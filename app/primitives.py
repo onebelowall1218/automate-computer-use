@@ -3,6 +3,7 @@ import os
 import subprocess
 import time
 
+from app.actuators import PatternActuator
 from app.observation import EXPAND_STATES, TOGGLE_STATES, diff, observe
 from app.policy import needs_human
 from app.selectors import resolve
@@ -45,9 +46,10 @@ class Primitive:
     verify: callable
 
 
-def run_primitive(name, hwnd, selector, approved=False, snapshot=None, **params):
-    """Resolve the target, check preconditions, act, then verify the effect."""
+def run_primitive(name, hwnd, selector, approved=False, snapshot=None, actuator=None, **params):
+    """Resolve the target, check preconditions, act (through the actuator), then verify the effect."""
     primitive = PRIMITIVES[name]
+    actuator = actuator or PatternActuator()
     before, checked = _find_target(primitive, hwnd, selector, approved, snapshot)
     if isinstance(checked, Outcome):
         checked.observe_ms = before.taken_ms
@@ -55,7 +57,7 @@ def run_primitive(name, hwnd, selector, approved=False, snapshot=None, **params)
 
     context = Context(hwnd, checked, before, params)
     try:
-        context.result = primitive.perform(checked.element, **params)
+        context.result = actuator.perform(primitive, context)
         result = primitive.verify(context)
     except Exception as error:
         result = Outcome("failed", f"{type(error).__name__}: {error}")
@@ -189,11 +191,14 @@ def _verify_set_value(context):
     return Outcome("ok" if reached else "failed", f'value={context.control.element.iface_value.CurrentValue!r}')
 
 
+def _scroll_percent(element):
+    return element.iface_scroll.CurrentVerticalScrollPercent
+
+
 def _scroll(element, direction):
     amount = SCROLL_AMOUNTS[direction]
-    scroll = element.iface_scroll
-    before = scroll.CurrentVerticalScrollPercent
-    scroll.Scroll(NO_SCROLL, amount)
+    before = _scroll_percent(element)
+    element.iface_scroll.Scroll(NO_SCROLL, amount)
     return before
 
 
@@ -216,4 +221,6 @@ PRIMITIVES = {p.name: p for p in [
               _verify_set_value),
     Primitive("read", None, _read_text, lambda context: Outcome("ok", "read", value=context.result)),
     Primitive("scroll", "scroll", _scroll, _verify_scroll),
+    Primitive("click", None, None, _verify_invoke),  # pointer only: controls that expose no pattern
+    Primitive("submit", None, None, _verify_invoke),  # pointer only: click the field, press Enter
 ]}

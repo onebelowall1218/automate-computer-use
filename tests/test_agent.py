@@ -1,7 +1,7 @@
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from app import agent, decision_loop
 from app.decision_engine import Decision
@@ -25,7 +25,7 @@ def fake_decide(*decisions, pins=None):
     """Return a decide() stand-in that records one model step per call."""
     queue = list(decisions)
 
-    def decide(instruction, history, run, model, pinned=None):
+    def decide(instruction, history, run, model, pinned=None, text_llm=None):
         if pins is not None:
             pins.append(pinned)
         result = queue.pop(0)
@@ -62,7 +62,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(executed.call_count, 1)
         executed.assert_called_once_with(
-            WINDOW["window_id"], "toggle_bold", expected_window=WINDOW, approved=False, text=None)
+            WINDOW["window_id"], "toggle_bold", expected_window=WINDOW, approved=False, text=None, actuator=ANY)
         self.assertEqual([s["step"] for s in result["history"]], [2])
         self.assertEqual(result["history"][0]["kind"], "execute")
 
@@ -114,7 +114,7 @@ class AgentTests(unittest.TestCase):
     def test_risky_action_asks_for_approval_and_runs_once_approved(self):
         calls = []
 
-        def execute(window_id, choice_id, expected_window=None, approved=False, text=None):
+        def execute(window_id, choice_id, expected_window=None, approved=False, text=None, actuator=None):
             calls.append(approved)
             if not approved:
                 raise decision_loop.NeedsApprovalError('"Delete" looks risky')

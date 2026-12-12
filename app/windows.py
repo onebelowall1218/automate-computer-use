@@ -5,7 +5,7 @@ import secrets
 
 from pywinauto import Desktop
 
-from app.console import CONSOLE_TITLE
+from app.console import CONSOLE_TITLE, OVERLAY_TITLE
 
 PATTERN_NAMES = [
     "invoke", "value", "text", "selection_item", "toggle",
@@ -37,7 +37,7 @@ def get_open_windows():
     windows = []
     for window in Desktop(backend="uia").windows():
         try:
-            if not window.is_visible() or window.window_text() == CONSOLE_TITLE:
+            if not window.is_visible() or window.window_text() in {CONSOLE_TITLE, OVERLAY_TITLE}:
                 continue
             info = window.element_info
             windows.append({

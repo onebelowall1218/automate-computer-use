@@ -18,6 +18,8 @@ ACTIONS = {
     "select": ("select", {}),
     "read": ("read", {}),
     "type": ("set_value", {}),
+    "click": ("click", {}),
+    "submit": ("submit", {}),
     "scroll_down": ("scroll", {"direction": "down"}),
     "scroll_up": ("scroll", {"direction": "up"}),
 }
@@ -37,11 +39,11 @@ class NeedsApprovalError(ValueError):
     pass
 
 
-def execute_action(window_id: str, choice_id: str, expected_window=None, approved=False, text=None):
+def execute_action(window_id: str, choice_id: str, expected_window=None, approved=False, text=None, actuator=None):
     """Revalidate the choice against the live window, then run it as a verified primitive."""
     try:
         window = _resolve_window(window_id, expected_window)
-        snapshot = observe(window["handle"])
+        snapshot = observe(window["handle"], clickable=True)
         choice = _find_choice(snapshot, window, choice_id)
         primitive, params = ACTIONS[choice["action"]]
         if choice["requires_input"]:
@@ -54,7 +56,7 @@ def execute_action(window_id: str, choice_id: str, expected_window=None, approve
             automation_id=choice["automation_id"] or None,
         )
         outcome = run_primitive(primitive, window["handle"], selector, approved=approved,
-                                snapshot=snapshot, **params)
+                                snapshot=snapshot, actuator=actuator, **params)
         if outcome.status == "blocked":
             raise NeedsApprovalError(outcome.evidence)
         if outcome.status == "failed":

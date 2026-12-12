@@ -5,7 +5,7 @@ import requests
 from app.action_executor import NeedsApprovalError, execute_action
 from app.apps import open_target
 from app.decision_engine import decide
-from app.models import ModelError
+from app.models import ModelError, planner_llm
 from app.questions import ask
 
 WAIT_SECONDS = 2
@@ -22,7 +22,7 @@ def run_decision(session, max_steps):
             return {"status": "cancelled"}
         pinned, session.pinned_window_id = session.pinned_window_id, None
         try:
-            decision = decide(session.instruction, run.history(), run, session.decider, pinned)
+            decision = decide(session.instruction, run.history(), run, session.decider, pinned, planner_llm)
         except (ModelError, requests.RequestException) as error:
             return {"status": "error", "message": f"The decision model failed: {error}"}
 
@@ -65,7 +65,8 @@ def _execute(session, decision):
         step.label = f"{choice['label']} in {choice['window_title'][:TITLE_CHARS]}" + (f' "{decision.text}"' if decision.text else "")
         try:
             result = execute_action(decision.window["window_id"], choice["id"], expected_window=decision.window,
-                                    approved=choice["id"] in session.approved, text=decision.text)
+                                    approved=choice["id"] in session.approved, text=decision.text,
+                                    actuator=session.actuator)
             step.status = result["status"]
             step.label += f" -> {result['evidence']}"
             if result["value"]:

@@ -13,6 +13,10 @@ ACTION_MAPPING = {
     "text": [("read", "Read text")],
     "scroll": [("scroll_down", "Scroll down"), ("scroll_up", "Scroll up")],
 }
+# Pointer-only choices: a control with no pattern can still be clicked, and a field can be sent with Enter.
+CLICKABLE_TYPES = {"Button", "ListItem", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "ComboBox", "Edit", "SplitButton"}
+CLICK_ACTION = ("click", "Click")
+SUBMIT_ACTION = ("submit", "Press Enter in")
 
 INPUT_ACTIONS = {"type"}
 URL_PATTERN = re.compile(r"\b(?:https?|file)://\S+", re.IGNORECASE)
@@ -40,9 +44,10 @@ def build_action_choices(controls, window_id, window_title):
         identity = _identity(control)
 
         seen = set()
-        for pattern, actions in ACTION_MAPPING.items():
-            if not patterns.get(pattern):
-                continue
+        extra = [SUBMIT_ACTION] if patterns.get("value") else []
+        if not any(patterns.get(pattern) for pattern in ACTION_MAPPING) and control.get("control_type") in CLICKABLE_TYPES:
+            extra.append(CLICK_ACTION)
+        for pattern, actions in [*((p, a) for p, a in ACTION_MAPPING.items() if patterns.get(p)), ("pointer", extra)]:
             for action, label in actions:
                 if action in seen:
                     continue

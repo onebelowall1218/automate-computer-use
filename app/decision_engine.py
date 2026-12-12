@@ -1,9 +1,14 @@
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
 import json
 import logging
 
+from pydantic import BaseModel
+import requests
+
 from app.decision_space import build_action_choices, launch_choices, system_choices, text_choices
+from app.models.errors import ModelError
 from app.screen import capture_png, encode_for_model
 from app.observation import observe, snapshot_controls
 from app.windows import get_open_windows, public_window
@@ -14,6 +19,9 @@ SYSTEM_CHOICE_COUNT = len(system_choices())
 SYSTEM_IDS = {choice["id"] for choice in system_choices()}
 GROUP_PREVIEW_LABELS = 10
 GROUP_LABEL_CHARS = 60
+ACTION_COUNTS_SHOWN = 4
+TEXT_SYSTEM = ("Reply with JSON {\"text\": ...}: exactly the text the instruction wants typed into the described field, "
+               "nothing more. Use an empty string when the instruction gives no such text.")
 CONTROL_FIELDS = ("id", "name", "control_type", "class_name", "automation_id", "visible", "enabled", "rectangle", "supported_patterns")
 
 NO_WINDOWS_MESSAGE = "No visible application windows were found. Open the target application and resubmit the instruction."
@@ -21,6 +29,10 @@ INSPECT_FAILED_MESSAGE = "I could not inspect the visible application windows. C
 CLARIFICATION_MESSAGE = ("I need clarification before continuing. Please identify the target window by title or window_id, "
                          "or clarify the instruction, then resubmit it.")
 INVALID_CHOICE_MESSAGE = "The decision model returned a choice that is not available. No action was executed."
+
+
+class TypedText(BaseModel):
+    text: str = ""
 
 
 @dataclass
@@ -59,7 +71,7 @@ class Decision:
         return response
 
 
-def decide(instruction, history, run, model, pinned_window_id=None) -> Decision:
+def decide(instruction, history, run, model, pinned_window_id=None, text_llm=None) -> Decision:
     """Pick a window (or use the human's pick), then an action in it; one step per model call."""
     png = capture_png()
     run.save_screenshot(png)
@@ -89,7 +101,7 @@ def decide(instruction, history, run, model, pinned_window_id=None) -> Decision:
         raise ValueError("The window selection model returned an unknown window.")
 
     try:
-        controls = snapshot_controls(observe(window["handle"]))
+        controls = snapshot_controls(observe(window["handle"], clickable=True))
     except Exception as error:
         raise ValueError(f"The selected window can no longer be inspected: {error}")
 
@@ -114,6 +126,8 @@ def decide(instruction, history, run, model, pinned_window_id=None) -> Decision:
         decision.status, decision.message = "awaiting_human", CLARIFICATION_MESSAGE
     elif decision.choice["requires_input"]:
         decision.text = _select_text(ask, instruction, decision.choice, history, model.max_choices - 1)
+        if decision.text is None and text_llm:
+            decision.text = _llm_text(run, text_llm, instruction, decision.choice)
         if decision.text is None:
             decision.status, decision.message = "awaiting_human", CLARIFICATION_MESSAGE
     return decision
@@ -122,6 +136,8 @@ def decide(instruction, history, run, model, pinned_window_id=None) -> Decision:
 def ask_choice(run, model, image, kind, state, instructions, criteria):
     """Ask the decision model one single-choice question as a recorded step; return (choice, confidence)."""
     with run.step(kind) as step:
+        step.choices = len(criteria)
+        run.emit("choices", kind=kind, total=len(criteria), by_action=_action_counts(kind, criteria))
         answer = model.choose(state, [image], instructions, criteria)
         step.choice_id, step.confidence, step.label = answer.choice, answer.confidence, criteria[answer.choice]
         step.model, step.input_tokens, step.fallback = answer.model or None, answer.prompt_tokens, answer.fallback
@@ -129,6 +145,14 @@ def ask_choice(run, model, image, kind, state, instructions, criteria):
             top = sorted(answer.probabilities.items(), key=lambda item: -item[1])[:3]
             step.detail = json.dumps({key: round(value, 3) for key, value in top}, indent=2)
     return answer.choice, answer.confidence
+
+
+def _action_counts(kind, criteria):
+    """A short breakdown of the options, e.g. {'Invoke control': 14, 'Type text into': 2}; only for action choices."""
+    if kind != "action_selection":
+        return {}
+    counts = Counter(label.split(":")[0] for label in criteria.values())
+    return dict(counts.most_common(ACTION_COUNTS_SHOWN))
 
 
 def _select_window(ask, instruction, windows, history, launches):
@@ -158,6 +182,19 @@ def _select_text(ask, instruction, choice, history, limit):
              "selection_guidance": "Choose exactly the text the instruction asks to type, nothing more. Choose system_human if it is not there."}
     choice_id, _ = ask("text_selection", state, "Choose the text to type into the field.", criteria)
     return texts.get(choice_id)
+
+
+def _llm_text(run, text_llm, instruction, choice):
+    """The rare case: no phrase of the instruction fits, so one small LLM call writes the text. None when it cannot."""
+    try:
+        with run.step("text") as step:
+            result = text_llm().ask_json(TypedText, TEXT_SYSTEM, f"Instruction: {instruction}\nField: {choice['label']}")
+            step.model, step.input_tokens, step.output_tokens = result.model or None, result.prompt_tokens, result.output_tokens
+            step.label = f'type "{result.value.text[:40]}"' if result.value.text else "no text found"
+    except (ModelError, requests.RequestException, RuntimeError) as error:
+        logger.warning("llm_text_failed run_id=%s error=%s", run.run_id, " ".join(str(error).split())[:200])
+        return None
+    return result.value.text.strip() or None
 
 
 def _narrow_actions(ask, instruction, window_view, actions, history, limit):

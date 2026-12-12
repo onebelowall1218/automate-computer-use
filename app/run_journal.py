@@ -4,13 +4,15 @@ from datetime import datetime, timezone
 from html import escape
 import logging
 from pathlib import Path
-from time import perf_counter
+import threading
+from time import perf_counter, time
 import uuid
 
 logger = logging.getLogger(__name__)
 
 LOG_ROOT = Path(__file__).resolve().parent.parent / "logs" / "runs"
 HISTORY_KINDS = {"execute", "wait", "human", "verify"}
+LLM_KINDS = {"plan", "text"}  # steps answered by an LLM; every other model step is a decision call
 
 
 def utc_now():
@@ -39,6 +41,11 @@ class Step:
     input_tokens: int = 0
     output_tokens: int = 0
     fallback: bool = False  # answered by a fallback model
+    choices: int = 0  # options the model was offered
+
+    @property
+    def is_llm(self):
+        return self.kind in LLM_KINDS
 
     def fail(self, error):
         self.status, self.error = "failed", str(error)
@@ -59,6 +66,8 @@ class Run:
         self.request_id = request_id or "unknown"
         self.steps: list[Step] = []
         self.screenshot = None
+        self.events: list[dict] = []
+        self._changed = threading.Condition()
         self.directory = Path(root or LOG_ROOT) / self.run_id
         self._started = perf_counter()
         self._journal_ok = self._write(
@@ -74,6 +83,7 @@ class Run:
     def step(self, kind):
         step = Step(number=len(self.steps) + 1, kind=kind, screenshot=self.screenshot)
         started = perf_counter()
+        self.emit("step_start", number=step.number, kind=kind)
         try:
             yield step
         except Exception as error:
@@ -83,6 +93,22 @@ class Run:
             step.duration_ms = (perf_counter() - started) * 1000
             self.steps.append(step)
             self._record(step)
+            self.emit("step_end", number=step.number, kind=kind, status=step.status, label=step.label,
+                      confidence=step.confidence, duration_ms=round(step.duration_ms), model=step.model,
+                      input_tokens=step.input_tokens, choices=step.choices, metrics=self.metrics())
+
+    def emit(self, type, **data):
+        """Publish one event to anyone streaming this run."""
+        with self._changed:
+            self.events.append({"seq": len(self.events) + 1, "t": round(time(), 3), "type": type, **data})
+            self._changed.notify_all()
+
+    def events_after(self, seq, timeout=15):
+        """Events after `seq`; waits up to `timeout` seconds when there are none yet."""
+        with self._changed:
+            if len(self.events) <= seq:
+                self._changed.wait(timeout)
+            return self.events[seq:]
 
     def save_screenshot(self, png):
         """Save the desktop image that the next steps are decided on."""
@@ -108,15 +134,29 @@ class Run:
         return False
 
     def metrics(self):
-        """Model usage so far: calls, context (input tokens) and fallbacks."""
+        """Model usage so far: calls, context (tokens), fallbacks, per-model totals and options per step."""
         calls = [step for step in self.steps if step.model]
+        by_model = {}
+        for step in calls:
+            total = by_model.setdefault(step.model, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "seconds": 0.0, "fallbacks": 0})
+            total["calls"] += 1
+            total["input_tokens"] += step.input_tokens
+            total["output_tokens"] += step.output_tokens
+            total["seconds"] = round(total["seconds"] + step.duration_ms / 1000, 2)
+            total["fallbacks"] += step.fallback
+        offered = [step.choices for step in calls if step.choices]
+        tokens_in, tokens_out = sum(s.input_tokens for s in calls), sum(s.output_tokens for s in calls)
         return {
-            "decision_calls": sum(step.kind != "plan" for step in calls),
-            "llm_calls": sum(step.kind == "plan" for step in calls),
-            "input_tokens": sum(step.input_tokens for step in calls),
-            "output_tokens": sum(step.output_tokens for step in calls),
+            "decision_calls": sum(not step.is_llm for step in calls),
+            "llm_calls": sum(step.is_llm for step in calls),
+            "input_tokens": tokens_in,
+            "output_tokens": tokens_out,
+            "context_tokens": tokens_in + tokens_out,
             "fallbacks": sum(step.fallback for step in calls),
             "model_seconds": round(sum(step.duration_ms for step in calls) / 1000, 2),
+            "choices_avg": round(sum(offered) / len(offered), 1) if offered else 0,
+            "choices_max": max(offered, default=0),
+            "by_model": by_model,
         }
 
     def pause(self, message=None):
@@ -133,7 +173,8 @@ class Run:
             f"- Timestamp (UTC): {utc_now()}",
             f"- Outcome: `{one_line(status)}`",
             f"- Total duration: {duration_ms:.1f} ms",
-            *[f"- {name}: {value}" for name, value in metrics.items()],
+            *[f"- {name}: {value}" for name, value in metrics.items() if name != "by_model"],
+            *[f"- {model}: {total}" for model, total in metrics["by_model"].items()],
         ]
         if message:
             lines.append(f"- Message: {one_line(message)}")
@@ -141,7 +182,7 @@ class Run:
         logger.info(
             "run_completed request_id=%s run_id=%s status=%s steps=%s duration_ms=%.1f %s",
             self.request_id, self.run_id, status, len(self.steps), duration_ms,
-            " ".join(f"{name}={value}" for name, value in metrics.items()),
+            " ".join(f"{name}={value}" for name, value in metrics.items() if name != "by_model"),
         )
 
     def _record(self, step):
@@ -163,7 +204,7 @@ class Run:
         ]
         if step.model:
             lines.append(f"- Model: `{step.model}`{' (fallback)' if step.fallback else ''}, "
-                         f"tokens in/out: {step.input_tokens}/{step.output_tokens}")
+                         f"tokens in/out: {step.input_tokens}/{step.output_tokens}, options offered: {step.choices}")
         if step.error:
             lines.append(f"- Error: {one_line(step.error)}")
         if step.detail:

@@ -5,6 +5,7 @@ from pywinauto import Desktop
 
 ACTION_PATTERNS = ("invoke", "toggle", "selection_item", "expand_collapse", "value", "text", "scroll")
 STATIC_TYPES = {"Text", "Edit", "Document"}
+CLICKABLE_TYPES = {"Button", "ListItem", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "ComboBox", "Edit", "SplitButton"}
 MAX_CONTROLS = 150
 MAX_VALUE_CHARS = 200
 TOGGLE_STATES = {0: "off", 1: "on", 2: "mixed"}
@@ -49,20 +50,20 @@ class Diff:
         return not (self.added or self.removed or self.changed or self.title)
 
 
-def observe(hwnd, include_static=False, max_controls=MAX_CONTROLS):
-    """Snapshot the actionable controls of one window."""
+def observe(hwnd, include_static=False, max_controls=MAX_CONTROLS, clickable=False):
+    """Snapshot the actionable controls of one window; `clickable` also keeps pattern-less buttons, links and the like."""
     started = perf_counter()
     window = Desktop(backend="uia").window(handle=hwnd)
-    snapshot = build_snapshot(window.descendants(), include_static, max_controls)
+    snapshot = build_snapshot(window.descendants(), include_static, max_controls, clickable)
     snapshot.title = window.window_text()
     snapshot.taken_ms = (perf_counter() - started) * 1000
     return snapshot
 
 
-def build_snapshot(elements, include_static=False, max_controls=MAX_CONTROLS):
+def build_snapshot(elements, include_static=False, max_controls=MAX_CONTROLS, clickable=False):
     snapshot = Snapshot()
     for position, element in enumerate(elements):
-        control = _describe(element, include_static)
+        control = _describe(element, include_static, clickable)
         if control is None:
             continue
         if len(snapshot.controls) >= max_controls:
@@ -149,7 +150,7 @@ def _describe_text(control):
     return " ".join(parts)
 
 
-def _describe(element, include_static):
+def _describe(element, include_static, clickable=False):
     """Return a Control, or None when the element is not worth showing."""
     try:
         info = element.element_info
@@ -161,7 +162,8 @@ def _describe(element, include_static):
             return None
 
         patterns = _patterns(element)
-        if not patterns and not (include_static and info.control_type in STATIC_TYPES):
+        keep = (include_static and info.control_type in STATIC_TYPES) or (clickable and info.control_type in CLICKABLE_TYPES)
+        if not patterns and not keep:
             return None
         value, state = _read_state(element, patterns)
         return Control(

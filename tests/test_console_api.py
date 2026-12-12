@@ -20,7 +20,7 @@ class ConsoleApiTests(unittest.TestCase):
 
         self.assertEqual(post.call_args_list[0].args[0], "http://host:1/agent/run")
         self.assertEqual(post.call_args_list[1].args[0], "http://host:1/agent/runs/abc/respond")
-        self.assertEqual(post.call_args_list[1].kwargs["json"], {"choice_id": "stop", "text": None})
+        self.assertEqual(post.call_args_list[1].kwargs["json"], {"choice_id": "stop", "text": None, "background": True})
 
     def test_server_errors_surface_their_detail(self):
         with patch("app.console.api.requests.post", return_value=response({"detail": "nope"}, ok=False)):

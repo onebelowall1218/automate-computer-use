@@ -1,10 +1,11 @@
+import json
 import logging
 from typing import Literal
 from time import perf_counter
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, model_validator
 import requests
 
@@ -50,11 +51,13 @@ class DecisionRequest(BaseModel):
 
 class AgentRunRequest(DecisionRequest):
     mode: Literal["plan", "decision"] = "decision"
+    background: bool = False
 
 
 class AnswerRequest(BaseModel):
     choice_id: str | None = None
     text: str | None = None
+    background: bool = False
 
     @model_validator(mode="after")
     def require_an_answer(self):
@@ -175,12 +178,13 @@ def execute(request: ExecuteRequest):
 
 @app.post("/agent/run")
 def run_agent(request: AgentRunRequest, http_request: Request):
-    return _agent_call(start_agent, request.instruction, http_request.state.request_id, request.mode)
+    return _agent_call(start_agent, request.instruction, http_request.state.request_id, request.mode,
+                       None, request.background)
 
 
 @app.post("/agent/runs/{run_id}/respond")
 def respond_to_agent(run_id: str, answer: AnswerRequest):
-    return _agent_call(resume_agent, run_id, answer.choice_id, answer.text)
+    return _agent_call(resume_agent, run_id, answer.choice_id, answer.text, answer.background)
 
 
 @app.get("/metrics")
@@ -191,6 +195,24 @@ def metrics():
 @app.get("/agent/runs")
 def agent_runs():
     return {"runs": list_sessions()}
+
+
+@app.get("/agent/runs/{run_id}/events")
+def agent_events(run_id: str, after: int = 0):
+    """Server-sent events of a run, from event number `after`; ends when the run finishes or needs a human."""
+    run = _agent_call(lambda: get_session(run_id).run)
+
+    def stream():
+        seen = after
+        while True:
+            for event in run.events_after(seen):
+                seen = event["seq"]
+                yield f"data: {json.dumps(event)}\n\n"
+                if event["type"] == "status" and event["status"] != "running":
+                    return
+            yield ": keep-alive\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
 
 
 @app.get("/agent/runs/{run_id}")
