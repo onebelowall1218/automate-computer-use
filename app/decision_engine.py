@@ -1,19 +1,22 @@
-
 import base64
-import requests
 import json
+import logging
+
 import mss
 import mss.tools
+import requests
 
 from app.control_discovery import get_window_controls
 from app.decision_space import build_decision_space
 
 
+logger = logging.getLogger(__name__)
+
 OLLAMA_URL = "http://localhost:11434/v1/systemone"
 MODEL = "d3:2b"
 
 
-def capture_screen_base64():
+def capture_screen_base64(journal=None, step=None):
     """Capture the primary monitor and return a Base64 PNG."""
     with mss.mss() as sct:
         monitor = sct.monitors[1]
@@ -23,20 +26,68 @@ def capture_screen_base64():
             screenshot.size
         )
 
+    if journal is not None:
+        journal.save_screenshot(step, image_bytes)
+
     return base64.b64encode(image_bytes).decode("utf-8")
 
 
-def decide(hwnd: int, instruction: str, history=None):
-    history = history or []
-    # 1. Discover controls in the target window
-    discovery = get_window_controls(hwnd)
+def _stage_start(stage, run_id, step):
+    logger.info(
+        "decision_stage_started run_id=%s step=%s stage=%s",
+        run_id,
+        step,
+        stage,
+    )
 
+
+def _stage_failed(stage, run_id, step, error):
+    logger.warning(
+        "decision_stage_failed run_id=%s step=%s stage=%s error_type=%s error=%s",
+        run_id,
+        step,
+        stage,
+        type(error).__name__,
+        " ".join(str(error).split()),
+    )
+
+
+def decide(hwnd: int, instruction: str, history=None, journal=None, step=None):
+    history = history or []
+    run_id = journal.run_id if journal else "standalone"
+
+    # 1. Discover controls in the target window
+    _stage_start("control_discovery", run_id, step)
+    try:
+        discovery = get_window_controls(hwnd)
+    except Exception as error:
+        _stage_failed("control_discovery", run_id, step, error)
+        raise
     if discovery.get("error"):
-        raise ValueError(discovery["error"])
+        error = ValueError(discovery["error"])
+        _stage_failed("control_discovery", run_id, step, error)
+        raise error
+    logger.info(
+        "decision_stage_completed run_id=%s step=%s stage=control_discovery controls=%s",
+        run_id,
+        step,
+        discovery.get("total_discovered", 0),
+    )
 
     # 2. Generate possible decisions
-    decision_space = build_decision_space(discovery["controls"])
+    _stage_start("decision_space", run_id, step)
+    try:
+        decision_space = build_decision_space(discovery["controls"])
+    except Exception as error:
+        _stage_failed("decision_space", run_id, step, error)
+        raise
     choices = decision_space["choices"]
+    logger.info(
+        "decision_stage_completed run_id=%s step=%s stage=decision_space choices=%s",
+        run_id,
+        step,
+        len(choices),
+    )
 
     # 3. Convert choices into d3 criteria
     criteria = {
@@ -45,7 +96,17 @@ def decide(hwnd: int, instruction: str, history=None):
     }
 
     # 4. Capture the screen
-    screenshot = capture_screen_base64()
+    _stage_start("screenshot_capture", run_id, step)
+    try:
+        screenshot = capture_screen_base64(journal=journal, step=step)
+    except Exception as error:
+        _stage_failed("screenshot_capture", run_id, step, error)
+        raise
+    logger.info(
+        "decision_stage_completed run_id=%s step=%s stage=screenshot_capture",
+        run_id,
+        step,
+    )
 
     # 5. Construct the d3 request
     payload = {
@@ -73,12 +134,23 @@ def decide(hwnd: int, instruction: str, history=None):
     }
 
     # 6. Ask d3 to make a decision
-    response = requests.post(
-        OLLAMA_URL,
-        json=payload,
-        timeout=120
+    _stage_start("model_request", run_id, step)
+    try:
+        response = requests.post(
+            OLLAMA_URL,
+            json=payload,
+            timeout=120
+        )
+        response.raise_for_status()
+        decision = response.json()
+    except Exception as error:
+        _stage_failed("model_request", run_id, step, error)
+        raise
+    logger.info(
+        "decision_stage_completed run_id=%s step=%s stage=model_request",
+        run_id,
+        step,
     )
-    response.raise_for_status()
 
     # 7. Return the decision without executing anything
     return {
@@ -86,5 +158,5 @@ def decide(hwnd: int, instruction: str, history=None):
         "instruction": instruction,
         "total_choices": len(choices),
         "choices": choices,
-        "decision": response.json()
+        "decision": decision
     }
