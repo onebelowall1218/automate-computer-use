@@ -6,6 +6,7 @@ import threading
 from app.actuators import create_actuator
 from app.decision_loop import run_decision
 from app.models import decider, planner_llm
+from app.perception import Perception
 from app.plan_loop import run_plan
 from app.questions import APPROVE_OPTION, CONTINUE_OPTION
 from app.run_journal import Run
@@ -41,6 +42,8 @@ class AgentSession:
         self.message = None
         self.question = None
         self.pinned_window_id = None
+        self.pin_windows = None
+        self.perception = Perception()
         self.approved = set()
         self.open_failures = Counter()
         self.failures = Counter()  # consecutive failures per choice id
@@ -157,6 +160,7 @@ def total_metrics():
         metrics = session.run.metrics()
         for model, usage in metrics.pop("by_model").items():
             by_model.setdefault(model, Counter()).update(usage)
+        metrics.pop("by_level")
         widest = max(widest, metrics.pop("choices_max"))
         metrics.pop("choices_avg")
         totals.update(metrics)

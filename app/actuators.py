@@ -21,6 +21,9 @@ class Actuator(ABC):
     def click_at(self, x, y, hwnd, label):
         raise PointerError("clicking a screen point needs the pointer actuator")
 
+    def drag_at(self, start, end, hwnd, label):
+        raise PointerError("dragging needs the pointer actuator")
+
     @abstractmethod
     def perform(self, primitive, context):
         """Act on `context.control`; return what the primitive's verify step needs."""
@@ -70,6 +73,13 @@ class PointerActuator(Actuator):
         self.overlay.move_to(x, y)
         self.overlay.pulse()
         pointer.click(x, y, hwnd)
+
+    def drag_at(self, start, end, hwnd, label):
+        pointer.bring_to_front(hwnd)
+        self.notify("cursor", x=start[0], y=start[1], label=label)
+        self.overlay.move_to(*start)
+        pointer.drag(start, end, hwnd)
+        self.overlay.move_to(*end)
 
     def _aim(self, context):
         """Glide to the control's centre and return the point; PointerError when it cannot be reached."""

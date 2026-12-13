@@ -1,6 +1,8 @@
 import hashlib
 import re
 
+from app.observation import CLICKABLE_TYPES
+
 # UI Automation pattern -> (choice action, label). "type" needs text, which a second decision picks from the instruction.
 ACTION_MAPPING = {
     "invoke": [("invoke", "Invoke control")],
@@ -12,7 +14,6 @@ ACTION_MAPPING = {
     "scroll": [("scroll_down", "Scroll down"), ("scroll_up", "Scroll up")],
 }
 # Pointer-only choices: a control with no pattern can still be clicked, and a field can be sent with Enter.
-CLICKABLE_TYPES = {"Button", "ListItem", "MenuItem", "TabItem", "Hyperlink", "CheckBox", "RadioButton", "ComboBox", "Edit", "SplitButton"}
 CLICK_ACTION = ("click", "Click")
 SUBMIT_ACTION = ("submit", "Press Enter in")
 
@@ -24,6 +25,7 @@ COMMON_APP_NAMES = ("Calculator", "Notepad", "Paint", "Microsoft Edge", "Google 
                     "PowerPoint", "Settings", "Snipping Tool", "Clock", "Photos", "Calendar", "Mail", "Microsoft Store")
 
 LLM_HELP = "system_llm"
+SWITCH_WINDOW = "system_window"
 
 SYSTEM_CHOICES = [
     {"id": "system_wait", "action": "wait", "label": "Wait and observe again"},
@@ -98,6 +100,12 @@ def llm_help_choices():
     """Offered only while the run may still ask an LLM for advice."""
     label = "This step is too hard for me (needs reading, reasoning or composing). Ask an LLM for advice"
     return [{"id": LLM_HELP, "action": "llm_help", "label": label, "control_id": None, "requires_input": False}]
+
+
+def switch_choices():
+    """Offered only while a kept window skipped the window choice, so the agent can still change window."""
+    label = "Choose a different window"
+    return [{"id": SWITCH_WINDOW, "action": "switch_window", "label": label, "control_id": None, "requires_input": False}]
 
 
 def launch_choices():

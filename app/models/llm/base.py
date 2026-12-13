@@ -7,6 +7,7 @@ class Reply:
     text: str
     prompt_tokens: int = 0
     output_tokens: int = 0
+    model: str = ""  # the model that answered, when it was not the primary
 
 
 @dataclass
@@ -21,6 +22,8 @@ class LlmResult:
 
 class LlmProvider(ABC):
     """Transport to one LLM backend: chat messages in, JSON text out."""
+
+    reasoning_effort = None  # "none" asks a reasoning model to answer straight away (short, clean JSON); not every provider uses it
 
     def __init__(self, model):
         self.model = model

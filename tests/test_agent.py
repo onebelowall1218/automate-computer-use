@@ -66,6 +66,31 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([s["step"] for s in result["history"]], [2])
         self.assertEqual(result["history"][0]["kind"], "execute")
 
+    def test_window_is_kept_after_an_action_that_worked_but_not_after_one_that_failed(self):
+        pins = []
+        self.run_with(decision(TOGGLE), decision(WAIT), decision(COMPLETE), pins=pins)
+        self.assertEqual(pins, [None, WINDOW["window_id"], WINDOW["window_id"]])
+
+        def failing(*args, **kwargs):
+            raise RuntimeError("control is gone")
+
+        pins = []
+        self.run_with(decision(TOGGLE), decision(COMPLETE), execute=failing, pins=pins)
+        self.assertEqual(pins, [None, None])
+
+    def test_a_system_point_that_found_nothing_counts_as_a_failure_so_it_is_dropped_after_two(self):
+        missed = Decision(choice_id="system_wait", window=WINDOW, choices=[WAIT], point_missed="system_point")
+        seen = []
+
+        def decide(instruction, history, run, model, pinned=None, text_llm=None, extras=None):
+            seen.append(extras.avoid)
+            with run.step("action_selection"):
+                return missed if len(seen) < 3 else decision(COMPLETE)
+
+        with patch.object(decision_loop, "decide", decide), patch.object(decision_loop, "WAIT_SECONDS", 0):
+            agent.start_agent("x")
+        self.assertEqual(["system_point" in avoid for avoid in seen], [False, False, True])
+
     def test_repeating_the_action_just_run_pauses_and_continue_allows_it(self):
         result, executed = self.run_with(decision(TOGGLE), decision(TOGGLE))
 

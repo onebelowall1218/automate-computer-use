@@ -1,5 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from functools import partial
 import json
 import logging
@@ -8,11 +9,12 @@ from pydantic import BaseModel
 import requests
 
 from app.decision_space import (COMMON_APP_NAMES, OPEN_APP, build_action_choices, launch_choices, llm_help_choices,
-                                system_choices, text_choices)
+                                switch_choices, system_choices, text_choices)
 from app import pointer
 from app.models.errors import ModelError
-from app.pointing import POINT, choose_point, point_choices, window_area
-from app.screen import capture_png, encode_for_model
+from app.perception.elements import Element
+from app.pointing import DRAG, POINT, point_choices, window_area
+from app.screen import capture_origin, capture_png, encode_for_model
 from app.observation import observe, snapshot_controls
 from app.windows import SHELL_CLASSES, get_open_windows, public_window
 
@@ -34,6 +36,7 @@ NO_WINDOWS_MESSAGE = "No visible application windows were found. Open the target
 INSPECT_FAILED_MESSAGE = "I could not inspect the visible application windows. Check UI Automation access and resubmit the instruction."
 CLARIFICATION_MESSAGE = ("I need clarification before continuing. Please identify the target window by title or window_id, "
                          "or clarify the instruction, then resubmit it.")
+DRAG_SIDE = 0.4  # a drag across an area is a square this share of its shorter side, round its centre
 INVALID_CHOICE_MESSAGE = "The decision model returned a choice that is not available. No action was executed."
 
 
@@ -51,6 +54,8 @@ class Extras:
     avoid: frozenset = frozenset()
     allow_llm_help: bool = False
     allow_point: bool = False
+    perception: object = None  # finds numbered boxes on the screen for system_point
+    pin_windows: frozenset | None = None  # windows open when the pinned one was kept; the pin holds only while they stay the same
 
     def state(self):
         shown = {"outline": self.outline, "llm_advice": self.advice, "note": self.note}
@@ -67,7 +72,10 @@ class Decision:
     windows: list = field(default_factory=list)  # public view of every visible window
     choices: list = field(default_factory=list)
     text: str | None = None  # what to type, for a choice that requires input
-    point: tuple | None = None  # screen point to click, for a system_point choice
+    point: tuple | None = None  # screen point to click, for a system_point choice (where a system_drag starts)
+    point_end: tuple | None = None  # where a system_drag ends
+    point_missed: str = ""  # the system_point or system_drag choice that found nothing, so it became a wait
+    target: object = None  # what is at that point (its label), checked by the risk policy
 
     @property
     def choice(self):
@@ -111,7 +119,10 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
         return Decision(status="awaiting_human", message=NO_WINDOWS_MESSAGE)
     public_windows = [public_window(window) for window in windows]
 
+    if extras.pin_windows is not None and extras.pin_windows != {w["window_id"] for w in public_windows}:
+        pinned_window_id = None  # a window appeared or closed (a dialog?): choose again
     window = next((w for w in windows if w["window_id"] == pinned_window_id), None)
+    kept = window is not None and extras.pin_windows is not None
     if window:
         choice_id, confidence = f"window_{pinned_window_id}", None
     else:
@@ -134,7 +145,8 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
         actions = [a for a in actions if a["action"] != "read"]
     window_view = public_window(window)
     early_choice = None
-    helper = (llm_help_choices() if extras.allow_llm_help else []) + (point_choices() if extras.allow_point else [])
+    helper = (llm_help_choices() if extras.allow_llm_help else []) + (point_choices() if extras.allow_point else []) + (switch_choices() if kept else [])
+    helper = [choice for choice in helper if choice["id"] not in extras.avoid]
     limit = model.max_choices - SYSTEM_CHOICE_COUNT - len(helper)
     if len(actions) > limit:  # only complex windows are routed through action groups first
         actions, early_choice = _narrow_actions(ask, instruction, window_view, actions, history, limit)
@@ -151,12 +163,14 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
         decision.status, decision.message = "invalid_decision", INVALID_CHOICE_MESSAGE
     elif choice_id == "system_human":
         decision.status, decision.message = "awaiting_human", CLARIFICATION_MESSAGE
-    elif choice_id == POINT:
-        pointer.bring_to_front(window["handle"])  # the grid is drawn on a fresh screenshot with this window on top
-        decision.point = choose_point(lambda image, *args: ask_choice(run, model, image, *args, extra_state=extras.state()),
-                                      capture_png(), window_area(window), instruction, history)
-        if decision.point is None:  # the model backed out of pointing: look again
-            decision.choice_id = "system_wait"
+    elif choice_id in (POINT, DRAG):
+        steps = [instruction] if choice_id == POINT else [f"{instruction} (the spot where the drag STARTS, on the surface being dragged across, not a tool or button)", f"{instruction} (the spot where the drag ENDS, on the same surface)"]
+        found = [_find_element(run, model, extras, window, controls, step, history) for step in steps]
+        if None in found:  # not on screen, or perception failed: look again
+            decision.choice_id, decision.point_missed = "system_wait", choice_id
+        else:
+            decision.point, decision.point_end = (found[0].center, None) if choice_id == POINT else _drag_ends(*found)
+            decision.target = SimpleNamespace(name=" ".join(e.label for e in found), automation_id="")
     elif decision.choice["requires_input"]:
         decision.text = _select_text(ask, instruction, decision.choice, history, model.max_choices - 1)
         if decision.text is None and text_llm:
@@ -167,18 +181,50 @@ def decide(instruction, history, run, model, pinned_window_id=None, text_llm=Non
 
 
 def ask_choice(run, model, image, kind, state, instructions, criteria, extra_state=None):
-    """Ask the decision model one single-choice question as a recorded step; return (choice, confidence)."""
+    """Ask the decision model one single-choice question as a recorded step; return (choice, confidence). `image` may be a list."""
     state = {**state, **(extra_state or {})}
     with run.step(kind) as step:
         step.choices = len(criteria)
         run.emit("choices", kind=kind, total=len(criteria), by_action=_action_counts(kind, criteria))
-        answer = model.choose(state, [image], instructions, criteria)
+        answer = model.choose(state, [image] if isinstance(image, str) else image, instructions, criteria)
         step.choice_id, step.confidence, step.label = answer.choice, answer.confidence, criteria[answer.choice]
         step.model, step.input_tokens, step.fallback = answer.model or None, answer.prompt_tokens, answer.fallback
         if answer.probabilities:
             top = sorted(answer.probabilities.items(), key=lambda item: -item[1])[:3]
             step.detail = json.dumps({key: round(value, 3) for key, value in top}, indent=2)
     return answer.choice, answer.confidence
+
+
+def _find_element(run, model, extras, window, controls, instruction, history):
+    """Scan the window's pixels (a System 0 step, no model), then let the decision model pick a box. None when nothing was found."""
+    pointer.bring_to_front(window["handle"])  # the scan sees a fresh screenshot with this window on top
+    perception = extras.perception
+    try:
+        with run.step("scan") as step:
+            scene = perception.scan(capture_png(), capture_origin(), _uia_elements(controls), window_area(window))
+            step.label, step.detail = f"{len(scene.elements)} boxes", json.dumps(scene.timings)
+    except Exception as error:  # the step records the failure; the run looks again instead of crashing
+        logger.warning("scan_failed run_id=%s error=%s", run.run_id, " ".join(str(error).split())[:200])
+        return None
+    ask = partial(ask_choice, run, model, extra_state=extras.state())
+    return perception.resolve(scene, instruction, history, ask, model.max_choices, run)
+
+
+def _drag_ends(start, end):
+    """Where a drag starts and ends. Two finds on the same area (a canvas named twice) drag a square across its middle, so a drawn oval is a circle."""
+    if not (_inside(start.center, end.bbox) or _inside(end.center, start.bbox)):
+        return start.center, end.center
+    left, top, right, bottom = max((start.bbox, end.bbox), key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+    (x, y), half = ((left + right) / 2, (top + bottom) / 2), min(right - left, bottom - top) * DRAG_SIDE / 2
+    return (round(x - half), round(y - half)), (round(x + half), round(y + half))
+
+
+def _inside(point, bbox):
+    return bbox[0] <= point[0] <= bbox[2] and bbox[1] <= point[1] <= bbox[3]
+
+
+def _uia_elements(controls):
+    return [Element(c["control_type"], c["name"], tuple(c["rectangle"].values()), 1.0, "uia") for c in controls if c.get("name") and c.get("rectangle")]
 
 
 def _action_counts(kind, criteria):
@@ -284,7 +330,7 @@ def _select_action(ask, instruction, window_view, controls, actions, history, he
             "and system_complete only when the instruction is already complete. "
             "Never invent a choice."
             + (" Choose system_llm only if this step needs reading, reasoning or composing that you cannot do from the options." if any(c["id"] == "system_llm" for c in helper) else "")
-            + (" Choose system_point only if the spot to click has no listed control (a board, canvas, map or picture). If which spot to click is not obvious from the instruction, choose system_llm first so an LLM can say where it is." if any(c["id"] == POINT for c in helper) else "")
+            + (" Choose system_point only if the spot to click has no listed control (a board, canvas, map or picture): the screen is then scanned and you pick a numbered box. Choose system_drag to draw a shape or line, or to move or resize something." if any(c["id"] == POINT for c in helper) else "")
         ),
     }
     criteria = {c["id"]: c["label"] for c in actions + system_choices() + list(helper)}

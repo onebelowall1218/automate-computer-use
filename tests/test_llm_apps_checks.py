@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 from app.checks import evaluate
-from app.models import LlmHandler, LlmProvider, ModelError, Reply, create_decider, create_llm
+from app.models import LlmHandler, LlmProvider, ModelError, Reply, create_decider, create_llm, fast_vision_llm
 from app.planner import Check, Plan, Target, build_prompt
 from tests.helpers import make_window
 
@@ -55,6 +55,17 @@ class LlmHandlerTests(unittest.TestCase):
         self.assertEqual(groq_payload["messages"][1]["content"][1]["image_url"]["url"], "data:image/png;base64,img")
         self.assertEqual(gemini_payload["contents"][0]["parts"][1]["inline_data"]["data"], "img")
         self.assertIn("status", gemini_payload["generationConfig"]["responseJsonSchema"]["properties"])
+
+
+    def test_the_vision_llm_answers_without_thinking_and_other_llms_are_unchanged(self):
+        groq = {"choices": [{"message": {"content": GOOD}}], "usage": {"prompt_tokens": 3}}
+        with patch("app.models.llm.providers.secret", return_value="k"), patch.dict("os.environ", {"FAST_VISION_MODEL": "groq:v"}), \
+             patch("app.models.http.requests.post", return_value=http_reply(groq)) as post:
+            fast_vision_llm().ask_json(Plan, "sys", "user", ["img"])
+            create_llm("groq:p").ask_json(Plan, "sys", "user")
+        vision, other = (call.kwargs["json"] for call in post.call_args_list)
+        self.assertEqual(vision["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", other)
 
 
 class DecisionProviderTests(unittest.TestCase):

@@ -1,10 +1,10 @@
 import logging
 
 from pydantic import BaseModel, Field
-import requests
 
 from app.decision_engine import ask_choice
-from app.models import ModelError, planner_llm
+from app.models import planner_llm
+from app.models.errors import GUARDED_ERRORS, ModelError
 from app.observation import observe, render
 from app.screen import capture_png, encode_for_model
 from app.windows import SHELL_CLASSES, get_open_windows
@@ -15,7 +15,6 @@ MIN_LLM_HELPS = 3  # per run; longer runs get one more per 10 steps
 ADVICE_DECISIONS = 8  # how many following decisions see an LLM's advice (a board move takes several)
 SCREEN_TEXT_CHARS = 2000
 MAX_OUTLINE_STEPS = 6
-GUARDED_ERRORS = (ModelError, requests.RequestException, RuntimeError)
 
 START_OPTIONS = {
     "no_outline": "Simple on-screen steps. No LLM needed.",

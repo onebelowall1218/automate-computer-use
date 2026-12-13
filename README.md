@@ -35,7 +35,8 @@ flowchart TD
 | UI Automation | PyWinAuto |
 | HTTP Client | Requests |
 | Decision Model | Gemini `gemini-decision-1` (or local Ollama `d3:2b`) |
-| Planner LLM | Groq `qwen/qwen3.8-27b` (or Gemini, Ollama) |
+| LLM | Groq `qwen/qwen3.8-27b`, falling back to Gemini `gemini-3.5-flash-lite` |
+| Screen perception | YOLO + RapidOCR (local), numbered boxes for canvases and games |
 | API Testing | Postman |
 
 ## Project Structure

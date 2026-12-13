@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from app.decision_engine import decide
+from app.decision_engine import Extras, decide
 from app.decision_space import build_action_choices
 from app.observation import build_snapshot, snapshot_controls
 from app.run_journal import Run
@@ -22,12 +22,12 @@ class DecideTests(unittest.TestCase):
         self.snapshot = build_snapshot([FakeElement("Bold (Ctrl+B)", toggle=0)])
         self.action_id = build_action_choices(snapshot_controls(self.snapshot), self.window["window_id"], self.window["title"])[0]["id"]
 
-    def decide(self, *choices, windows=None, snapshot=None, pinned=None, max_choices=255):
+    def decide(self, *choices, windows=None, snapshot=None, pinned=None, max_choices=255, extras=None):
         model = FakeDecider(*choices, max_choices=max_choices)
         with patch("app.decision_engine.capture_png", return_value=png_bytes()), \
              patch("app.decision_engine.get_open_windows", return_value=[self.window] if windows is None else windows), \
              patch("app.decision_engine.observe", return_value=snapshot or self.snapshot):
-            return decide("Make it bold", [], self.run, model, pinned), model
+            return decide("Make it bold", [], self.run, model, pinned, None, extras), model
 
     def test_window_ids_are_opaque(self):
         self.assertNotEqual(make_window_id(1, 7), make_window_id(2, 7))
@@ -52,6 +52,48 @@ class DecideTests(unittest.TestCase):
         decision, _ = self.decide(self.action_id, pinned=self.window["window_id"])
         self.assertEqual(decision.choice_id, self.action_id)
         self.assertEqual([s.kind for s in self.run.steps], ["action_selection"])
+
+    def test_kept_window_skips_selection_and_offers_a_switch(self):
+        extras = Extras(pin_windows=frozenset({self.window["window_id"]}))
+        _, model = self.decide(self.action_id, pinned=self.window["window_id"], extras=extras)
+        self.assertEqual([s.kind for s in self.run.steps], ["action_selection"])
+        self.assertIn("system_window", model.calls[0]["choices"])
+
+    def test_kept_window_is_dropped_when_another_window_appears(self):
+        dialog = make_window(hwnd=202, title="Save as")
+        extras = Extras(pin_windows=frozenset({self.window["window_id"]}))
+        _, model = self.decide(self.window_choice, self.action_id, windows=[self.window, dialog], pinned=self.window["window_id"], extras=extras)
+        self.assertEqual([s.kind for s in self.run.steps], ["window_selection", "action_selection"])
+        self.assertNotIn("system_window", model.calls[1]["choices"])
+
+    def test_system_point_scans_the_window_and_clicks_the_box_the_model_picked(self):
+        scene = SimpleNamespace(elements=[1, 2], timings={"yolo_s": 0.5})
+        found = SimpleNamespace(center=(40, 50), label="Queen")
+        perception = SimpleNamespace(scan=lambda *args: scene, resolve=lambda *args: found)
+        extras = Extras(allow_point=True, perception=perception)
+        with patch("app.decision_engine.pointer"), patch("app.decision_engine.window_area", return_value=(0, 0, 9, 9)), \
+             patch("app.decision_engine.capture_origin", return_value=(0, 0)):
+            decision, _ = self.decide(self.window_choice, "system_point", extras=extras)
+        self.assertEqual((decision.choice_id, decision.point, decision.target.name), ("system_point", (40, 50), "Queen"))
+        self.assertEqual([(s.kind, s.level) for s in self.run.steps[1:]], [("action_selection", "1A"), ("scan", "0")])
+        self.assertEqual(self.run.steps[-1].label, "2 boxes")
+
+    def test_a_drag_across_one_area_uses_its_middle_and_two_distinct_spots_are_kept(self):
+        from app.decision_engine import _drag_ends
+        from app.perception import Element
+        canvas = Element("vlm", "canvas", (100, 100, 600, 400), 1.0, "vlm")
+        self.assertEqual(_drag_ends(canvas, canvas), ((290, 190), (410, 310)))
+        named_twice = Element("vlm", "canvas area", (200, 150, 480, 350), 1.0, "vlm")  # a different box on the same canvas
+        self.assertEqual(_drag_ends(canvas, named_twice), ((290, 190), (410, 310)))
+        piece, square = Element("Button", "", (0, 0, 10, 10), 1.0, "yolo"), Element("Button", "", (200, 0, 210, 10), 1.0, "yolo")
+        self.assertEqual(_drag_ends(piece, square), ((5, 5), (205, 5)))
+
+    def test_system_point_looks_again_when_the_element_is_not_on_screen(self):
+        perception = SimpleNamespace(scan=lambda *args: SimpleNamespace(elements=[], timings={}), resolve=lambda *args: None)
+        with patch("app.decision_engine.pointer"), patch("app.decision_engine.window_area", return_value=(0, 0, 9, 9)), \
+             patch("app.decision_engine.capture_origin", return_value=(0, 0)):
+            decision, _ = self.decide(self.window_choice, "system_point", extras=Extras(allow_point=True, perception=perception))
+        self.assertEqual(decision.choice_id, "system_wait")
 
     def test_missing_app_is_opened_by_name_and_never_asks_the_human(self):
         shell = make_window(hwnd=9, title="Taskbar")

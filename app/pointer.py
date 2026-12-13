@@ -4,6 +4,7 @@ from ctypes import wintypes
 import time
 
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)  # screen pixels, as UI Automation and screen capture report them
 except (OSError, AttributeError):
@@ -17,6 +18,7 @@ SW_RESTORE = 9
 GA_ROOTOWNER = 3
 WHEEL_NOTCH = 120
 CLICK_PAUSE, KEY_PAUSE, FOCUS_PAUSE = 0.05, 0.02, 0.15
+DRAG_STEPS, DRAG_PAUSE = 20, 0.015
 MAX_TYPED_CHARS = 300
 
 
@@ -88,9 +90,19 @@ def bring_to_front(hwnd):
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
         time.sleep(FOCUS_PAUSE)
-    if user32.GetAncestor(user32.GetForegroundWindow(), GA_ROOTOWNER) != user32.GetAncestor(hwnd, GA_ROOTOWNER):
+    if not is_front(hwnd):
         user32.SetForegroundWindow(hwnd)
         time.sleep(FOCUS_PAUSE)
+    if not is_front(hwnd):  # Windows refuses focus to a background process; borrow the focused window's input queue
+        mine, theirs = kernel32.GetCurrentThreadId(), user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+        user32.AttachThreadInput(mine, theirs, True)
+        user32.SetForegroundWindow(hwnd)
+        user32.AttachThreadInput(mine, theirs, False)
+        time.sleep(FOCUS_PAUSE)
+
+
+def is_front(hwnd):
+    return user32.GetAncestor(user32.GetForegroundWindow(), GA_ROOTOWNER) == user32.GetAncestor(hwnd, GA_ROOTOWNER)
 
 
 def click(x, y, hwnd):
@@ -103,6 +115,25 @@ def click(x, y, hwnd):
         _send(_mouse(LEFT_DOWN))
         time.sleep(CLICK_PAUSE)
         _send(_mouse(LEFT_UP))
+
+
+def drag(start, end, hwnd):
+    """Press at `start`, move to `end` in small steps like a hand would, release; only if the target window is under the start."""
+    bring_to_front(hwnd)
+    if not is_front(hwnd):
+        raise PointerError("the window could not be brought to the front, so the drag would not register")
+    if root_window(*start) != user32.GetAncestor(hwnd, GA_ROOTOWNER):
+        raise PointerError(f"another window covers {start}")
+    with keep_user_pointer():
+        user32.SetCursorPos(*start)
+        _send(_mouse(LEFT_DOWN))
+        time.sleep(DRAG_PAUSE * 4)  # let the app register the press before the pointer moves
+        try:
+            for step in range(1, DRAG_STEPS + 1):
+                user32.SetCursorPos(*(round(a + (b - a) * step / DRAG_STEPS) for a, b in zip(start, end)))
+                time.sleep(DRAG_PAUSE)
+        finally:
+            _send(_mouse(LEFT_UP))  # never leave the button held
 
 
 def type_text(text):

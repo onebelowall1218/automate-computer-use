@@ -13,8 +13,21 @@ logger = logging.getLogger(__name__)
 LOG_ROOT = Path(__file__).resolve().parent.parent / "logs" / "runs"
 HISTORY_LIMIT = 12
 HISTORY_KINDS = {"execute", "wait", "human", "verify"}
-LLM_KINDS = {"plan", "text", "outline", "llm_help", "answer"}  # steps answered by an LLM; every other model step is a decision call
+LLM_KINDS = {"plan", "text", "outline", "llm_help", "answer", "vision_find"}  # steps answered by an LLM; every other model step is a decision call
+NESTED_METRICS = {"by_model", "by_level"}
+ACTION_KINDS = {"execute", "wait", "verify", "scan"}  # System 0 work: no model
 LOW_CONFIDENCE = 0.5
+
+
+def level_of(kind):
+    """Which level did this step: 0 acts, scans and checks, 1A chooses, 1B finds a missing box, 2 writes (an LLM), human answers."""
+    if kind == "vision_find":
+        return "1B"
+    if kind in LLM_KINDS:
+        return "2"
+    if kind in ACTION_KINDS:
+        return "0"
+    return "human" if kind == "human" else "1A"
 
 
 def utc_now():
@@ -44,6 +57,10 @@ class Step:
     output_tokens: int = 0
     fallback: bool = False  # answered by a fallback model
     choices: int = 0  # options the model was offered
+
+    @property
+    def level(self):
+        return level_of(self.kind)
 
     @property
     def is_llm(self):
@@ -150,6 +167,13 @@ class Run:
             total["seconds"] = round(total["seconds"] + step.duration_ms / 1000, 2)
             total["fallbacks"] += step.fallback
         offered = [step.choices for step in calls if step.choices]
+        by_level = {}
+        for step in calls:
+            total = by_level.setdefault(step.level, {"calls": 0, "seconds": 0.0, "input_tokens": 0, "output_tokens": 0})
+            total["calls"] += 1
+            total["seconds"] = round(total["seconds"] + step.duration_ms / 1000, 2)
+            total["input_tokens"] += step.input_tokens
+            total["output_tokens"] += step.output_tokens
         tokens_in, tokens_out = sum(s.input_tokens for s in calls), sum(s.output_tokens for s in calls)
         return {
             "decision_calls": sum(not step.is_llm for step in calls),
@@ -159,10 +183,14 @@ class Run:
             "context_tokens": tokens_in + tokens_out,
             "fallbacks": sum(step.fallback for step in calls),
             "model_seconds": round(sum(step.duration_ms for step in calls) / 1000, 2),
+            "action_seconds": round(sum(step.duration_ms for step in self.steps if step.level == "0") / 1000, 2),
+            "failed_steps": sum(step.status == "failed" for step in self.steps),
+            "human_steps": sum(step.level == "human" for step in self.steps),
             "low_confidence_steps": sum(step.confidence is not None and step.confidence < LOW_CONFIDENCE for step in calls),
             "choices_avg": round(sum(offered) / len(offered), 1) if offered else 0,
             "choices_max": max(offered, default=0),
             "by_model": by_model,
+            "by_level": by_level,
         }
 
     def pause(self, message=None):
@@ -179,8 +207,9 @@ class Run:
             f"- Timestamp (UTC): {utc_now()}",
             f"- Outcome: `{one_line(status)}`",
             f"- Total duration: {duration_ms:.1f} ms",
-            *[f"- {name}: {value}" for name, value in metrics.items() if name != "by_model"],
+            *[f"- {name}: {value}" for name, value in metrics.items() if name not in NESTED_METRICS],
             *[f"- {model}: {total}" for model, total in metrics["by_model"].items()],
+            *[f"- level {level}: {total}" for level, total in metrics["by_level"].items()],
         ]
         if message:
             lines.append(f"- Message: {one_line(message)}")
@@ -188,7 +217,7 @@ class Run:
         logger.info(
             "run_completed request_id=%s run_id=%s status=%s steps=%s duration_ms=%.1f %s",
             self.request_id, self.run_id, status, len(self.steps), duration_ms,
-            " ".join(f"{name}={value}" for name, value in metrics.items() if name != "by_model"),
+            " ".join(f"{name}={value}" for name, value in metrics.items() if name not in NESTED_METRICS),
         )
 
     def _record(self, step):

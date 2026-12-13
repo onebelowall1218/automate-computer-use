@@ -5,3 +5,4 @@ logs/runs/
 evals/results/
 .env
 .vscode/
+temp/
