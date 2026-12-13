@@ -11,7 +11,7 @@ from app.pointing import DRAG, POINT, control_at, window_area
 from app.policy import needs_human
 from app.observation import observe
 from app.screen import capture_origin, capture_png, changed
-from app.gates import MIN_LLM_HELPS, end_gate, llm_help, start_gate
+from app.gates import MIN_LLM_HELPS, AnswerUnavailable, end_gate, llm_help, start_gate
 from app.models import ModelError, planner_llm
 from app.questions import ask
 
@@ -64,7 +64,11 @@ def run_decision(session, max_steps):
                     llm_help(session, decision.window)
                 continue
             session.complete_rechecked = False
-            return {"status": "completed", "message": _guarded(end_gate, session) if session.gates else None}
+            try:
+                message = _guarded(end_gate, session) if session.gates else None
+            except AnswerUnavailable as error:
+                return {"status": "error", "message": str(error)}
+            return {"status": "completed", "message": _with_unconfirmed(run, message)}
         if choice["id"] == LLM_HELP:
             llm_help(session, decision.window)
         elif choice["id"] == SWITCH_WINDOW:
@@ -113,6 +117,14 @@ def _keep_window(session, decision):
 def _switch_window(session):
     with session.run.step("execute") as step:
         step.choice_id, step.label = SWITCH_WINDOW, "Look at a different window"
+
+
+def _with_unconfirmed(run, message):
+    """Completion is the decision model's claim; say so when the last action showed no visible effect."""
+    last = next((step for step in reversed(run.steps) if step.kind == "execute"), None)
+    if last is None or last.status == "ok":
+        return message
+    return f"{message or 'Done.'} The last action ({last.status}) showed no confirmed effect, so check the screen."
 
 
 def _guarded(function, session):

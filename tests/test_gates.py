@@ -99,6 +99,30 @@ class GateTests(SessionCase):
         self.assertEqual(session.run.metrics()["llm_calls"], 1)
 
 
+class FailurePathTests(SessionCase):
+    def test_llm_text_never_carries_an_option_id(self):
+        session = self.session()
+        self.with_llm(FakeLlm({"advice": "Pick m17 or system_complete, then click win_ab12_control_3 on the board."}))
+        gates.llm_help(session, WINDOW)
+        self.assertEqual(session.advice, "Pick or , then click on the board.")
+
+    def test_a_needed_answer_that_could_not_be_written_is_an_error_not_done(self):
+        session = self.session("answer_llm")
+        self.with_llm(FakeLlm(error=RuntimeError("down")))
+        with self.assertRaises(gates.AnswerUnavailable):
+            gates.end_gate(session)
+
+    def test_completion_says_so_when_the_last_action_had_no_confirmed_effect(self):
+        from app.run_journal import Run
+        with TemporaryDirectory() as root:
+            run = Run("x", root=root)
+            with run.step("execute") as step:
+                step.status = "uncertain"
+            self.assertIn("no confirmed effect", decision_loop._with_unconfirmed(run, None))
+            run.steps[-1].status = "ok"
+            self.assertEqual(decision_loop._with_unconfirmed(run, "Done."), "Done.")
+
+
 class LoopTests(SessionCase):
     def run_loop(self, *decisions):
         session = self.session()

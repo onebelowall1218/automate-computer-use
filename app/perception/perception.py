@@ -51,10 +51,11 @@ class Perception:
         base, scale = marks.model_image(scene.png)
         images = [marks.encode(base), marks.encode(marks.draw_marks(base, scene.elements, scene.origin, scale))]
         picked = gate.choose_element(ask, scene, instruction, list(history), images, limit)
-        if picked != gate.NEED_VLM:
-            return picked
-        found = vlm.find_missing(self.llm, scene, instruction, images, base.size, scale, run)
-        return scene.add(found) if found else None
+        if picked == gate.NEED_VLM:
+            found = vlm.find_missing(self.llm, scene, instruction, images, base.size, scale, run)
+            picked = scene.add(found) if found else None
+        self._record_choice(scene, picked, run)
+        return picked
 
     @property
     def yolo(self):
@@ -76,6 +77,17 @@ class Perception:
             from app.models import fast_vision_llm
             self._llm = fast_vision_llm()
         return self._llm
+
+    def _record_choice(self, scene, element, run):
+        """Save the full-size scene with every box and the chosen one in green; later steps of the run show this image."""
+        if run is None:
+            return
+        marked = marks.draw_marks(Image.open(BytesIO(scene.png)), scene.elements, scene.origin, 1.0, chosen=element)
+        buffer = BytesIO()
+        marked.save(buffer, format="PNG")
+        run.save_screenshot(buffer.getvalue())
+        with run.step("element_marked") as step:
+            step.label = f"m{element.id} {element.label}".strip() if element else "no box chosen: the element is not on screen"
 
     def _unchanged(self, png, origin, area):
         if not (area and self._last and self._last[1] == area):

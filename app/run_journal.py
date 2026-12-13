@@ -15,7 +15,7 @@ HISTORY_LIMIT = 12
 HISTORY_KINDS = {"execute", "wait", "human", "verify"}
 LLM_KINDS = {"plan", "text", "outline", "llm_help", "answer", "vision_find"}  # steps answered by an LLM; every other model step is a decision call
 NESTED_METRICS = {"by_model", "by_level"}
-ACTION_KINDS = {"execute", "wait", "verify", "scan"}  # System 0 work: no model
+ACTION_KINDS = {"execute", "wait", "verify", "scan", "element_marked"}  # System 0 work: no model
 LOW_CONFIDENCE = 0.5
 
 

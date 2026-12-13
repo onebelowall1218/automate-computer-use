@@ -1,4 +1,5 @@
 import logging
+import re
 
 from pydantic import BaseModel, Field
 
@@ -31,6 +32,7 @@ ANSWERS = {
     "answer_unknown": "I could not tell from the screen.",
 }
 NO_ANSWER_MESSAGE = "Done."
+OPTION_ID = re.compile(r"\b(?:win_\w+|system_\w+|answer_\w+|text_\d+|m\d+|no_outline|llm_outline)\b")  # ids the decision model is offered
 
 OUTLINE_SYSTEM = (f"Reply with JSON {{\"steps\": [...]}}: at most {MAX_OUTLINE_STEPS} short steps, in order, a person would take on a Windows "
                   "desktop to do the task. No explanations.")
@@ -40,6 +42,10 @@ HELP_SYSTEM = ("Reply with JSON {\"advice\": ...}: one or two sentences telling 
                "(left/centre/right, top/middle/bottom), whose turn it is, and if a click was just made, where the second click goes.")
 ANSWER_SYSTEM = ("Reply with JSON {\"text\": ...}: answer the task's question in a few plain sentences, using only the screenshot "
                  "and the window text. Say so if the screen does not show the answer.")
+
+
+class AnswerUnavailable(Exception):
+    """The task needs a written answer and no LLM could write it."""
 
 
 class Outline(BaseModel):
@@ -63,14 +69,14 @@ def start_gate(session):
     if choice == "llm_outline":
         session.outline = _ask_llm(session, "outline", Outline, OUTLINE_SYSTEM,
                                    f"Task: {session.instruction}\nOpen windows: {_titles()}",
-                                   lambda value: value.steps[:MAX_OUTLINE_STEPS]) or []
+                                   lambda value: [_plain(step) for step in value.steps[:MAX_OUTLINE_STEPS]]) or []
 
 
 def llm_help(session, window):
     """The decision model found this step too hard: an LLM gives advice in words, the decision model still chooses."""
     user = (f"Task: {session.instruction}\nOutline: {session.outline}\nDone so far: {session.run.history()}\n"
             f"Window text:\n{_screen_text(window)}")
-    advice = _ask_llm(session, "llm_help", Advice, HELP_SYSTEM, user, lambda value: value.advice.strip(), [_screen()])
+    advice = _ask_llm(session, "llm_help", Advice, HELP_SYSTEM, user, lambda value: _plain(value.advice), [_screen()])
     session.llm_helps += 1
     if advice:
         session.advice, session.advice_left = advice, ADVICE_DECISIONS
@@ -89,7 +95,10 @@ def end_gate(session):
         return ANSWERS[answer]
     if choice == "answer_llm":
         user = f"Task: {session.instruction}\nDone so far: {session.run.history()}\nWindow text:\n{text}"
-        return _ask_llm(session, "answer", Answer, ANSWER_SYSTEM, user, lambda value: value.text.strip(), [image]) or NO_ANSWER_MESSAGE
+        answer = _ask_llm(session, "answer", Answer, ANSWER_SYSTEM, user, lambda value: value.text.strip(), [image])
+        if not answer:
+            raise AnswerUnavailable("The task needs a written answer, but no LLM could write it (rate limit or outage).")
+        return answer
     return NO_ANSWER_MESSAGE
 
 
@@ -105,6 +114,11 @@ def _ask_llm(session, kind, schema, system, user, extract, images=()):
         logger.warning("llm_unavailable kind=%s error=%s", kind, " ".join(str(error).split())[:200])
         return None
     return value
+
+
+def _plain(text):
+    """LLM text for the decision model: words only, never an option id it could answer with instead of choosing."""
+    return " ".join(OPTION_ID.sub("", text).split())
 
 
 def _screen():

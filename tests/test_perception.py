@@ -130,8 +130,23 @@ class ResolveTests(unittest.TestCase):
             self.resolve(FakeAsk("need_vlm"), scene, FakeLlm(located), run)
             self.assertEqual((run.steps[0].kind, run.steps[0].label, run.steps[0].level), ("vision_find", "gear", "1B"))
             self.assertIsNone(self.resolve(FakeAsk("need_vlm"), scene, FakeLlm(error=ModelError("rate limited")), run))
-            self.assertEqual(run.steps[1].status, "failed")
+            finds = [step for step in run.steps if step.kind == "vision_find"]
+            self.assertEqual(finds[1].status, "failed")
+            marked = [step for step in run.steps if step.kind == "element_marked"]
+            self.assertEqual((len(marked), marked[0].label, marked[1].label.startswith("no box")), (2, "m2 gear", True))
+            self.assertEqual((run.directory / marked[0].screenshot).exists(), True)  # the annotated image is in the run's logs
         self.assertEqual(len(scene.elements), 2)  # only the first, successful call added the gear
+
+    def test_the_chosen_box_is_green_and_the_others_keep_their_colours(self):
+        from PIL import Image
+        from app.perception import marks
+        image = Image.new("RGB", (400, 200), "white")
+        first, second = box("Button", (20, 40, 120, 100)), box("Button", (200, 40, 300, 100))
+        first.id, second.id = 1, 2
+        marked = marks.draw_marks(image, [first, second], (0, 0), 1.0, chosen=second)
+        self.assertEqual((marked.getpixel((20, 70)), marked.getpixel((200, 70)), marked.getpixel((250, 70))),
+                         (marks.MARK_COLOR, marks.CHOSEN_COLOR, marked.getpixel((250, 70))))
+        self.assertNotEqual(marked.getpixel((250, 70)), (255, 255, 255))  # the chosen box is filled see-through, not left blank
 
 
 class UiaFusionTests(unittest.TestCase):

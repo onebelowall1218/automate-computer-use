@@ -40,3 +40,12 @@ One live run, 72.4 s wall clock, status `completed`. The screenshot afterwards s
 - Failed steps 0, human steps 0, fallbacks 0 (the decision model never failed; the LLM fallback itself is not counted in `fallbacks`, it shows as the model name).
 - Cost: not estimated, the free-tier prices are unknown to the app.
 - Not good: the first drag started in the toolbar; the second one drew the oval. Action choices sent about 18k input tokens each (about 180 options).
+
+## Phase 4 live checks (13 Dec 2026)
+
+| Run | Task | Status | Decision calls | Input tokens | Model s | Action s |
+|---|---|---|---|---|---|---|
+| `601d2a54...` | Open Paint, draw one circle | completed, 298 x 299 px circle | 9 (+2 finder) | 72,651 | 30.1 | 35.2 |
+| `bb313726...` | 2 plus 3 in Calculator | completed | 9 | 43,328 | 23.1 | 8.6 |
+
+The Paint run saved two `element_marked` images (steps 11 and 15); the Calculator run saved none (plain controls, no scan).

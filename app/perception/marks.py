@@ -6,6 +6,8 @@ from PIL import Image, ImageDraw, ImageFont
 from app.screen import MODEL_IMAGE_SIZE
 
 MARK_COLOR, TEXT_COLOR = (255, 0, 80), (0, 120, 255)
+CHOSEN_COLOR, CHOSEN_FILL = (0, 190, 90), 70  # the green of a selection: a thick outline and a see-through fill
+CHOSEN_WIDTH = 4
 FONT_SIZE = 13
 
 
@@ -23,21 +25,35 @@ def encode(image):
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def draw_marks(image, elements, origin, scale):
-    """Numbered boxes on a copy of `image`; element boxes are desktop pixels, `scale` maps them to this image."""
-    marked = image.copy()
-    canvas, font = ImageDraw.Draw(marked), _font()
+def draw_marks(image, elements, origin, scale, chosen=None):
+    """Numbered boxes on a copy of `image`; element boxes are desktop pixels, `scale` maps them to this image.
+
+    The `chosen` element is drawn last in green, so it reads as the selected one.
+    """
+    marked = image.convert("RGBA")
+    font = _font()
     for element in elements:
-        left, top, right, bottom = ((element.bbox[0] - origin[0]) * scale, (element.bbox[1] - origin[1]) * scale,
-                                    (element.bbox[2] - origin[0]) * scale, (element.bbox[3] - origin[1]) * scale)
-        color = MARK_COLOR if element.interactive else TEXT_COLOR
-        canvas.rectangle((left, top, right, bottom), outline=color, width=1)
-        tag = str(element.id)
-        width = canvas.textlength(tag, font=font) + 4
-        tag_top = max(0, top - FONT_SIZE - 3)  # above the box, so the element's own text stays readable
-        canvas.rectangle((left, tag_top, left + width, tag_top + FONT_SIZE + 3), fill=color)
-        canvas.text((left + 2, tag_top), tag, fill="white", font=font)
-    return marked
+        if element is not chosen:
+            _mark(marked, element, origin, scale, font, MARK_COLOR if element.interactive else TEXT_COLOR)
+    if chosen is not None:
+        _mark(marked, chosen, origin, scale, font, CHOSEN_COLOR, CHOSEN_WIDTH, CHOSEN_FILL)
+    return marked.convert("RGB")
+
+
+def _mark(image, element, origin, scale, font, color, width=1, fill=0):
+    box = ((element.bbox[0] - origin[0]) * scale, (element.bbox[1] - origin[1]) * scale,
+           (element.bbox[2] - origin[0]) * scale, (element.bbox[3] - origin[1]) * scale)
+    if fill:
+        layer = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        ImageDraw.Draw(layer).rectangle(box, fill=color + (fill,))
+        image.alpha_composite(layer)
+    canvas = ImageDraw.Draw(image)
+    canvas.rectangle(box, outline=color, width=width)
+    tag = str(element.id)
+    tag_width = canvas.textlength(tag, font=font) + 4
+    tag_top = max(0, box[1] - FONT_SIZE - 3)  # above the box, so the element's own text stays readable
+    canvas.rectangle((box[0], tag_top, box[0] + tag_width, tag_top + FONT_SIZE + 3), fill=color)
+    canvas.text((box[0] + 2, tag_top), tag, fill="white", font=font)
 
 
 def _font():
