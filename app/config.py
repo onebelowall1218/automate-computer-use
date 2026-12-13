@@ -20,3 +20,18 @@ def secret(name):
     if not value:
         raise RuntimeError(f"{name} is not set in .env")
     return value
+
+
+def demo_mode():
+    """DEMO_MODE=1: the overlay and console show up in screen recordings (otherwise they are hidden from every capture) and clicks are highlighted."""
+    load_env()
+    return os.environ.get("DEMO_MODE", "0") == "1"
+
+
+def highlight_ms():
+    """How long the chosen element is outlined before a click or drag (HIGHLIGHT_MS; 400 in demo mode, else off)."""
+    load_env()
+    try:
+        return max(0, int(os.environ.get("HIGHLIGHT_MS", "")))
+    except ValueError:
+        return 400 if demo_mode() else 0

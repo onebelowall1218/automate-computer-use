@@ -1,3 +1,4 @@
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -89,6 +90,7 @@ class Run:
         self._changed = threading.Condition()
         self.directory = Path(root or LOG_ROOT) / self.run_id
         self._started = perf_counter()
+        self.started_utc = utc_now()
         self._journal_ok = self._write(
             "# Desktop Controller Run\n\n"
             f"- Run ID: `{self.run_id}`\n"
@@ -214,11 +216,25 @@ class Run:
         if message:
             lines.append(f"- Message: {one_line(message)}")
         self._write("\n".join(lines) + "\n")
+        self._write_trace(status, message, duration_ms, metrics)
         logger.info(
             "run_completed request_id=%s run_id=%s status=%s steps=%s duration_ms=%.1f %s",
             self.request_id, self.run_id, status, len(self.steps), duration_ms,
             " ".join(f"{name}={value}" for name, value in metrics.items() if name not in NESTED_METRICS),
         )
+
+    def _write_trace(self, status, message, duration_ms, metrics):
+        """trace.json beside run.md: the same run as data (steps, models, tokens, times), for tools and `python -m app.runs`."""
+        trace = {"run_id": self.run_id, "request_id": self.request_id, "started_utc": self.started_utc, "status": status,
+                 "message": message, "duration_ms": round(duration_ms), "metrics": metrics,
+                 "steps": [{**step.summary(), "level": step.level, "model": step.model, "fallback": step.fallback,
+                            "input_tokens": step.input_tokens, "output_tokens": step.output_tokens,
+                            "duration_ms": round(step.duration_ms), "screenshot": step.screenshot} for step in self.steps]}
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            (self.directory / "trace.json").write_text(json.dumps(trace, indent=1), encoding="utf-8")
+        except (OSError, TypeError) as error:
+            self._warn("trace_write_failed", error)
 
     def _record(self, step):
         logger.info(

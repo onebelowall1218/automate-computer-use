@@ -1,331 +1,173 @@
-# Windows Desktop Controller
+# Desktop Controller
 
-A Python-based Windows desktop automation controller driven by decision models (default: Gemini `gemini-decision-1`), with an LLM plan mode.
+An AI agent that uses a Windows desktop the way a person does: it looks at the screen, picks one option from a short list, moves a cursor, clicks, checks that the screen changed, and asks a human before anything risky.
 
-The system observes the desktop, discovers available UI controls, generates possible actions, and asks a decision model to select the next action. Design: [HLD](app/docs/hld.md), [LLD](app/docs/lld.md).
+The point of the design is **cost and reliability**: a model never writes free-form code or coordinates. It only **chooses from a numbered list** that local code builds from the real UI, and cheap local work (UI Automation, YOLO + OCR) comes before any model call.
 
-The long-term objective is to build an iterative desktop agent capable of executing multi-step tasks with verification, execution history, and human handover.
-
-## Architecture
+## How it works
 
 ```mermaid
-flowchart TD
-    A["User Instruction"] --> B["Virtual Desktop Screenshot"]
-    B --> C["Visible Window Discovery"]
-    C --> D["Controls per Window"]
-    D --> E["Window-scoped Dynamic Choices"]
-    E --> F["Decision Model Selects Window and Action"]
-    F --> G{"Unique target?"}
-    G -->|No| H["Ask for clarification"]
-    G -->|Yes| I["Resolve opaque window ID internally"]
-    I --> J["Rediscover and validate controls"]
-    J --> K["Allowlisted UI Automation Action"]
-    K --> L["Execution History"]
-    L --> B
+flowchart LR
+    classDef zero fill:#d9f2e6,stroke:#1b8a5a,color:#0b3d2a
+    classDef oneA fill:#dce9ff,stroke:#2f6fdd,color:#0c2a5c
+    classDef oneB fill:#fff1cc,stroke:#d19a00,color:#5c4300
+    classDef two fill:#f3e0ff,stroke:#9b3fd1,color:#40125c
+    classDef human fill:#ffe0e0,stroke:#d13f3f,color:#5c1212
+
+    U([Task]):::human --> S0
+    subgraph S0 [System 0: local code, no model, free]
+        A1[Windows, controls, screenshot]:::zero
+        A2[YOLO + OCR numbered boxes]:::zero
+        A3[Click, type, drag, verify the change]:::zero
+        A4[Risk policy, window pin]:::zero
+    end
+    S0 -->|every choice| S1A
+    subgraph S1A [System 1A: decision model]
+        B1[Pick window, action or box from a list]:::oneA
+    end
+    S1A -->|element has no box| S1B
+    subgraph S1B [System 1B: vision LLM]
+        C1[Find the one missing element]:::oneB
+    end
+    S1A -->|needs words| S2
+    subgraph S2 [System 2: text LLM]
+        D1[Outline, advice, written answer]:::two
+    end
+    S1A -->|risky, unsure, repeated| H([Human answers in the console]):::human
+    S1B --> S1A
+    S2 -->|words only, ids removed| S1A
 ```
 
-## Tech Stack
-
-| Component | Technology |
-|---|---|
-| Language | Python |
-| API Framework | FastAPI |
-| Server | Uvicorn |
-| Screen Capture | MSS |
-| UI Automation | PyWinAuto |
-| HTTP Client | Requests |
-| Decision Model | Gemini `gemini-decision-1` (or local Ollama `d3:2b`) |
-| LLM | Groq `qwen/qwen3.8-27b`, falling back to Gemini `gemini-3.5-flash-lite` |
-| Screen perception | YOLO + RapidOCR (local), numbered boxes for canvases and games; each perception step saves an annotated image in the run log (all boxes, the chosen one in green) |
-| API Testing | Postman |
-
-## Project Structure
-
-```text
-desktop-controller/
-├── app/
-│   ├── main.py             HTTP routes and request logging
-│   ├── windows.py          window and control discovery, opaque window ids
-│   ├── plan_loop.py        plan mode: one text-only plan, run, verify
-│   ├── decision_loop.py    decision mode: one action at a time
-│   ├── planner.py          plan schema, prompt, validators
-│   ├── models/             decision/ and llm/ providers, factories, http, errors
-│   ├── config.py           .env loader
-│   ├── apps.py             launch allow-list
-│   ├── checks.py           success checks
-│   ├── observation.py      compact, diffable window snapshots
-│   ├── selectors.py        find a control by name, type, id or position
-│   ├── primitives.py       verified UI Automation actions
-│   ├── policy.py           risky controls need human approval
-│   ├── decision_space.py   controls -> action choices
-│   ├── screen.py           screen capture and model-sized image encoding
-│   ├── decision_engine.py  window selection -> action routing -> action selection
-│   ├── action_executor.py  revalidation, allowlist, execution
-│   ├── agent.py            decide/act loop, pausable sessions
-│   ├── console/            side window for answering the agent
-│   ├── run_journal.py      numbered steps, timing, Markdown journal
-│   └── logging_config.py
-├── evals/                  real-desktop task suite, no model calls
-├── tests/
-├── requirements.txt
-└── README.md
-```
-
-See [app/docs/usage_guide.md](app/docs/usage_guide.md) for running the agent and answering its questions, and [app/docs/evals.md](app/docs/evals.md) for the primitives, observation and evals.
-
-## Steps
-
-A step is one unit of work: a single model call (`window_selection`, `action_routing`,
-`action_selection`), an action `execute`, or a `wait`. Steps are numbered per run, timed,
-logged, and written to `logs/runs/<run_id>/run.md` with the screenshot they were decided on.
-
-## Prerequisites
-
-- Windows 10 or Windows 11
-- Python 3.10+
-- API keys in `.env`: `gemini_api_key` (and `groq_api_key` if you use Groq)
-- Optional: Ollama with `d3:2b` for a local decision model (`DECISION_MODEL=ollama:d3:2b`)
-- Postman (optional, for API testing)
-
-See [app/docs/usage_guide.md](app/docs/usage_guide.md) for model settings.
-
-## Installation
-
-Clone the repository:
-
-```bash
-git clone <repository-url>
-cd desktop-controller
-```
-
-Create a virtual environment:
-
-```bash
-python -m venv .venv
-```
-
-Activate it:
-
-```bash
-.venv\Scripts\activate
-```
-
-Install dependencies:
-
-```bash
-pip install fastapi uvicorn mss pywinauto requests Pillow
-```
-
-## Running the Application
-
-Start the FastAPI server:
-
-```bash
-uvicorn app.main:app --reload
-```
-
-API documentation:
-
-```text
-http://127.0.0.1:8000/docs
-```
-
-## API Endpoints
-
-### 1. Health Check
-
-```http
-GET /health
-```
-
-Checks whether the FastAPI application is running.
-
-### 2. Capture Screen
-
-```http
-GET /screen
-```
-
-Captures the full virtual desktop and returns a PNG image.
-
-### 3. Discover Foreground Window Controls
-
-```http
-GET /controls
-```
-
-Returns controls for the foreground window as a developer diagnostic. It
-returns an opaque `window_id` and no native handles. The agent does not use the
-foreground window as its implicit task target.
-
-### 4. Discover Windows
-
-```http
-GET /windows
-```
-
-Returns visible desktop windows and their metadata. Each window has an opaque
-`window_id`; Windows handles are not returned. IDs remain valid while the
-server process is running. Refresh this endpoint after a server restart.
-
-Example response:
-
-```json
-{
-  "windows": [
-    {
-      "window_id": "win_8d41c2f08a91d4e7",
-      "title": "Untitled - Notepad",
-      "class_name": "Notepad",
-      "process_id": 7340,
-      "rectangle": {"left": 120, "top": 80, "right": 920, "bottom": 680}
-    }
-  ]
-}
-```
-
-### 5. Discover Window Controls
-
-```http
-GET /windows/{window_id}/controls
-```
-
-Discovers UI Automation controls in the specified window. The response
-contains the opaque `window_id` and control metadata without native handles.
-
-### 6. Generate Decision Space
-
-```http
-GET /windows/{window_id}/decision-space
-```
-
-Generates possible actions from the selected window's controls and their
-supported UI Automation patterns. Choice IDs are scoped to the window.
-
-### 7. Get a Decision
-
-```http
-POST /decide
-Content-Type: application/json
-```
-
-Example request:
-
-```json
-{
-  "instruction": "Make the text in Notepad bold."
-}
-```
-
-The decision engine captures the virtual desktop, discovers visible windows
-and their actionable controls, then sends the instruction, screenshot, window
-metadata, controls, and choices to the decision model, which selects one window-scoped choice.
-If no visible windows are found or the decision model requests clarification, the response
-includes `status: "awaiting_human"`, a clarification message, and candidate
-windows when available. Name a candidate or include its `window_id` in a new
-instruction request; the agent does not keep resumable clarification sessions.
-
-### 8. Execute an Action
-
-```http
-POST /execute
-Content-Type: application/json
-```
-
-Example request:
-
-```json
-{
-  "window_id": "win_8d41...",
-  "choice_id": "win_8d41_control_69_toggle"
-}
-```
-
-The low-level executor only permits the Bold toggle in Notepad. The endpoint
-accepts an opaque `window_id`, never a Windows handle.
-
-### 9. Run the Agent
-
-```http
-POST /agent/run
-Content-Type: application/json
-```
-
-Example request:
-
-```json
-{
-  "instruction": "Make the text in Notepad bold."
-}
-```
-
-The orchestrator runs a bounded decision-execution loop with a maximum of 10
-steps. It selects among all visible windows, and asks the caller to clarify by
-resubmitting the instruction if the target window is ambiguous.
-
-## Current Capabilities
-
-- Full virtual desktop screen capture.
-- Windows application discovery.
-- Opaque window IDs at HTTP boundaries; handles remain internal.
-- UI Automation control discovery.
-- Supported-pattern detection.
-- Dynamic action-choice generation.
-- Screenshot-based decision-model choices.
-- Decision probability output.
-- Initial allowlisted UI action execution.
-- Bounded agent orchestration.
-- Basic decision and execution history.
-
-## Current Limitations
-
-- Only a small subset of UI actions can be executed.
-- Action verification is not implemented.
-- Task completion is not independently verified.
-- Human handover currently returns a handover status but does not support resuming.
-- The agent stops after 30 steps (model calls, executions and waits each count).
-- History is currently in memory and is not persisted.
-- Screenshots cover the full virtual desktop and are not cropped to a selected window.
-- Model probabilities are not calibrated confidence guarantees.
-
-## Development Roadmap
-
-| Milestone | Description | Status |
+| Level | Does | Cost |
 |---|---|---|
-| M1 | Screen capture | Complete |
-| M2 | Window and control discovery | Complete |
-| M2.1 | UI Automation patterns | Complete |
-| M3 | Dynamic decision-space generation | Complete |
-| M4 | Decision engine | Implemented and tested |
-| M5 | Initial action executor | Implemented |
-| M6 | Agent orchestrator | Initial implementation |
-| M7 | Action verification | Pending |
-| M8 | Human handover and resume | Pending |
-| M9 | Reliable end-to-end execution | Pending |
+| System 0 | Reads the desktop with Windows UI Automation, scans canvases and games with a local YOLO + OCR model, performs and verifies every action | none |
+| System 1A | A *decision model* picks one option (up to 255 per call) | one call per step |
+| System 1B | A vision LLM finds the one element that has no box | only when needed |
+| System 2 | A text LLM writes an outline, advice or a final answer | only when needed |
 
-## Design Principles
+Engineering points:
 
-- The decision model makes decisions; Python executes them.
-- Choices are generated dynamically from the current UI.
-- Decisions must be validated before execution.
-- Controls must be rediscovered before actions are performed.
-- Execution must remain bounded and allowlisted.
-- Actions must eventually be verified against the resulting UI state.
-- Sensitive operations require human approval.
+- **Choose, never invent.** The model returns an option id; Python validates it and re-discovers the control before acting, so a bad answer cannot click an arbitrary place.
+- **Fallback chains.** Every model has an ordered fallback list; a daily quota fails at once instead of sleeping. A needed answer that cannot be written ends the run as `error`, never "Done.".
+- **Safety.** A risk policy stops on controls such as delete, send, buy or close and waits for a human; repeated failures and low confidence also hand over to the human.
+- **Verification.** After a click or drag the dragged region is compared before and after; a drag that draws nothing is retried once, then marked `uncertain`.
+- **Traceable.** Every run writes `logs/runs/<id>/run.md` (readable, with screenshots) and `trace.json` (data). For perception steps the saved image shows **every detected box (pink-red controls, blue text) and the chosen one in green**.
+- **Tested.** 170 unit tests plus a real-desktop eval suite (`evals/`) that runs without any model.
 
-## Development Philosophy
+Design documents: [HLD](app/docs/hld.md), [LLD](app/docs/lld.md), [usage guide](app/docs/usage_guide.md), [evals](app/docs/evals.md), [metrics](metrics.md).
 
-Build a working prototype first and improve it iteratively.
+## Quick start (Windows 10 or 11)
 
-Prioritize:
-1. Correctness.
-2. Observable execution.
-3. Reliable verification.
-4. Safety.
-5. Multi-step task support.
+You need **Python 3.10 or newer** from [python.org](https://www.python.org/downloads/) (the installer includes tkinter, which the cursor overlay and console use) and **one free Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey).
 
-Avoid introducing unnecessary frameworks or additional LLMs.
+```powershell
+git clone <repository-url>
+cd <repository-folder>
+powershell -ExecutionPolicy Bypass -File setup.ps1
+```
+
+`setup.ps1` creates the virtual environment `env\`, installs `requirements.txt` (PyTorch and YOLO make this a few GB, so allow several minutes) and copies `.env.example` to `.env`. Then open `.env` and paste your key:
+
+```text
+gemini_api_key=YOUR_KEY_HERE
+```
+
+Start the server and the side console:
+
+```powershell
+.\run.ps1
+```
+
+Type a task in the small console window (bottom-right corner), for example `Compute 2 plus 3 in the calculator`, and press Enter. Keep your hands off the mouse while the agent works. The first screen scan loads the YOLO model (about 11 s, and the checkpoint downloads once); later scans take about 3 s.
+
+Prefer plain HTTP? With the server running (`http://127.0.0.1:8000/docs` has the interactive API):
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/agent/run -H "Content-Type: application/json" -d "{\"instruction\": \"Open Paint and draw one circle on the canvas\"}"
+```
+
+Manual start without the scripts:
+
+```powershell
+env\Scripts\python.exe -m uvicorn app.main:app
+env\Scripts\python.exe -m app.console
+```
+
+### Look at what the agent did
+
+```powershell
+env\Scripts\python.exe -m app.runs list
+env\Scripts\python.exe -m app.runs show <run id or first characters>
+env\Scripts\python.exe -m app.runs clean --keep 50
+```
+
+Open `logs\runs\<id>\run.md` for the step-by-step journal with screenshots.
+
+### Run the tests
+
+```powershell
+env\Scripts\python.exe -m unittest discover -s tests -t .
+```
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `setup.ps1` cannot be run | Use the command above with `-ExecutionPolicy Bypass`, or run PowerShell as your user |
+| `Python was not found` | Install Python from python.org and tick "Add python.exe to PATH" |
+| Port 8000 is busy | `.\run.ps1 -Port 8765` |
+| 429 / rate limit | Free tiers are limited; add a second provider in `.env` (see `.env.example`) or wait |
+| The agent does nothing in an admin (elevated) window | Windows blocks input into elevated windows from a normal process; start the server from an elevated PowerShell |
+| First step is slow | The YOLO model is loading and its checkpoint downloads once (needs internet) |
+
+## Settings
+
+All settings live in `.env` (see `.env.example`): models (`DECISION_MODEL`, `PLANNER_MODEL`, fallbacks), `ACTUATOR`, `CURSOR_OVERLAY`. Provider details and measured model comparisons are in the [usage guide](app/docs/usage_guide.md).
+
+## API
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Is the server running |
+| `GET /screen` | PNG of the whole virtual desktop |
+| `GET /windows`, `GET /windows/{id}/controls`, `GET /windows/{id}/decision-space` | What the agent sees, with opaque window ids (no native handles) |
+| `POST /decide` | One decision for an instruction, nothing executed |
+| `POST /agent/run` | Run the agent loop (`mode`: `decision` or `plan`, `max_steps`, `background`) |
+| `POST /agent/runs/{id}/respond` | Answer a question from the agent (approve a risky click, pick a window) |
+| `GET /agent/runs`, `GET /agent/runs/{id}`, `GET /agent/runs/{id}/events` | Runs, and a server-sent event stream of one |
+| `GET /metrics` | Calls, tokens and fallbacks since the server started |
+
+## Project structure
+
+```text
+app/
+  main.py              HTTP API
+  agent.py             sessions: start, pause for a human, resume
+  decision_loop.py     decision mode: one action at a time, retries, completion
+  decision_engine.py   window -> action -> box selection
+  gates.py             start gate (outline) and end gate (answer)
+  windows.py, observation.py, selectors.py    UI Automation discovery
+  actuators.py, pointer.py, overlay.py, motion.py   real clicks, cursor glide, green highlight
+  perception/          YOLO + OCR scan, fusion, numbered boxes, vision finder, annotated images
+  models/              decision and LLM providers, fallback chains
+  policy.py            risky controls need a human
+  run_journal.py       run.md and trace.json
+  runs.py              python -m app.runs
+  console/             side window for tasks and questions
+evals/                 real-desktop task suite (no model calls)
+tests/                 unit tests
+```
+
+## Current limits
+
+- Windows only (it uses Windows UI Automation and the Win32 API); `requirements.txt` installs on macOS and Linux for development, but the agent does not run there. Needs a visible desktop session (no lock screen).
+- The vision finder is noisy for very small elements; the screen-change check catches a drag that draws nothing, not one that lands in the wrong place.
+- A window with about 180 options costs about 18k input tokens per decision.
+- Free API tiers are rate limited.
+- Phase 5, a published benchmark against baselines, is not done yet.
 
 ## License
 
-Add your preferred license before public distribution.
+The code in this repository is released under the [MIT License](LICENSE).
+
+**Third-party notice:** the perception module uses [Ultralytics](https://github.com/ultralytics/ultralytics) and a YOLO checkpoint, both licensed **AGPL-3.0**. If you redistribute or host a service that includes them, AGPL-3.0 terms apply to that combination. The checkpoint is downloaded on first use and is not stored in this repository.

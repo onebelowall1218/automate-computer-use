@@ -1,7 +1,28 @@
-fastapi==0.168.0
-uvicorn==0.56.0
-pywinauto==0.6.9
-mss==10.2.0
-pillow==13.0.0
-pydantic==2.14.4
-requests==2.34.2
+# Desktop Controller dependencies. Python 3.10+.  Install with:  pip install -r requirements.txt
+# The agent itself runs on Windows only; the Windows-specific packages below are skipped on other systems.
+
+# API server and models
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.6
+requests>=2.31
+
+# Screen capture and images
+mss>=9.0
+pillow>=10.0
+
+# Windows desktop access (UI Automation, window handles)
+pywinauto>=0.6.8; sys_platform == "win32"
+pywin32>=306; sys_platform == "win32"
+
+# Screen perception (local YOLO + OCR; the YOLO checkpoint downloads on first use)
+numpy>=1.26
+opencv-python-headless>=4.9
+ultralytics>=8.3
+rapidocr>=3.0
+onnxruntime>=1.18
+
+# PyTorch for YOLO. A plain `pip install` gets a build that works everywhere (CPU is enough: about 3 s per scan).
+# For an NVIDIA GPU see https://pytorch.org/get-started/locally/
+torch>=2.2
+torchvision>=0.17

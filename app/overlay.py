@@ -6,6 +6,7 @@ import time
 import tkinter as tk
 
 from app import motion
+from app.config import demo_mode
 from app.console import OVERLAY_TITLE
 from app.pointer import position, user32
 
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 KEY_COLOR = "#010203"  # drawn as transparent
 CURSOR_FILL, CURSOR_EDGE, RIPPLE = "#ff7a00", "#ffffff", "#ff7a00"
+SELECT_GREEN = "#00be5a"  # the colour of the chosen box in the annotated run image (marks.CHOSEN_COLOR)
 ARROW = [(0, 0), (0, 17), (4, 13), (8, 21), (11, 20), (7, 12), (13, 12)]
 FRAME_MS, RIPPLE_FRAMES, RIPPLE_RADIUS = 16, 12, 22
 ARRIVAL_TIMEOUT = 5
@@ -30,6 +32,9 @@ class NullOverlay:
         pass
 
     def pulse(self):
+        pass
+
+    def highlight(self, box, milliseconds):
         pass
 
     def hide(self):
@@ -56,6 +61,12 @@ class Overlay:
 
     def pulse(self):
         self.commands.put(("pulse", None, None))
+
+    def highlight(self, box, milliseconds):
+        """Outline a screen rectangle in selection green for `milliseconds`, then return."""
+        done = threading.Event()
+        self.commands.put(("highlight", (box, milliseconds), done))
+        done.wait(milliseconds / 1000 + ARRIVAL_TIMEOUT)
 
     def hide(self):
         self.commands.put(("hide", None, None))
@@ -84,6 +95,8 @@ class Overlay:
         self._cover_desktop()
         self.arrow = self.canvas.create_polygon(self._arrow_at(0, 0), fill=CURSOR_FILL, outline=CURSOR_EDGE, width=1.5, state="hidden")
         self.ripple = self.canvas.create_oval(0, 0, 0, 0, outline=RIPPLE, width=2, state="hidden")
+        self.box = self.canvas.create_rectangle(0, 0, 0, 0, outline=SELECT_GREEN, fill=SELECT_GREEN, stipple="gray25", width=4, state="hidden")
+        self.box_until, self.box_done = 0, None
         self.at = None
         self.glide = None
         self.rings = 0
@@ -94,7 +107,8 @@ class Overlay:
         width, height = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN), user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        if not demo_mode():  # hidden from capture so the agent never sees it; a demo recording needs it visible
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         self.root.geometry(f"{width}x{height}{x:+d}{y:+d}")
         user32.SetWindowPos(hwnd, -1, x, y, width, height, 0x0010)  # topmost, no activation
         self.origin = (x, y)
@@ -110,6 +124,7 @@ class Overlay:
             pass
         self._advance_glide()
         self._advance_ripple()
+        self._advance_box()
         self.root.after(FRAME_MS, self._frame)
 
     def _command(self, name, value, arrived):
@@ -117,7 +132,16 @@ class Overlay:
             self._start_glide(value, arrived)
         elif name == "pulse":
             self.rings = RIPPLE_FRAMES
+        elif name == "highlight":
+            box, milliseconds = value
+            left, top = self._local(box[0], box[1])
+            right, bottom = self._local(box[2], box[3])
+            self.canvas.coords(self.box, left, top, right, bottom)
+            self.canvas.itemconfigure(self.box, state="normal")
+            self.canvas.tag_lower(self.box)
+            self.box_until, self.box_done = time.monotonic() + milliseconds / 1000, arrived
         elif name == "hide":
+            self.canvas.itemconfigure(self.box, state="hidden")
             self.canvas.itemconfigure(self.arrow, state="hidden")
             self.canvas.itemconfigure(self.ripple, state="hidden")
             self.at = self.glide = None
@@ -138,6 +162,12 @@ class Overlay:
         if progress >= 1:
             self.glide = None
             arrived.set()
+
+    def _advance_box(self):
+        if self.box_done and time.monotonic() >= self.box_until:
+            self.canvas.itemconfigure(self.box, state="hidden")
+            self.box_done.set()
+            self.box_done = None
 
     def _advance_ripple(self):
         if not self.rings:

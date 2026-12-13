@@ -53,7 +53,7 @@ class Perception:
         picked = gate.choose_element(ask, scene, instruction, list(history), images, limit)
         if picked == gate.NEED_VLM:
             found = vlm.find_missing(self.llm, scene, instruction, images, base.size, scale, run)
-            picked = scene.add(found) if found else None
+            picked = scene.add(self._inside_area(scene, found)) if found else None
         self._record_choice(scene, picked, run)
         return picked
 
@@ -88,6 +88,16 @@ class Perception:
         run.save_screenshot(buffer.getvalue())
         with run.step("element_marked") as step:
             step.label = f"m{element.id} {element.label}".strip() if element else "no box chosen: the element is not on screen"
+
+    def _inside_area(self, scene, element):
+        """A found box cut to the scanned window area, so a loose vision answer never reaches over the taskbar or other windows."""
+        area = self._last[1] if self._last and self._last[0] is scene else None
+        if area:
+            left, top, right, bottom = area
+            box = (max(element.bbox[0], left), max(element.bbox[1], top), min(element.bbox[2], right), min(element.bbox[3], bottom))
+            if box[2] > box[0] and box[3] > box[1]:
+                element.bbox = box
+        return element
 
     def _unchanged(self, png, origin, area):
         if not (area and self._last and self._last[1] == area):

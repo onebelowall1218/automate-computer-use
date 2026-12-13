@@ -1,0 +1,8 @@
+# Optional extras. Install with:  pip install -r requirements-optional.txt
+
+# A local decision/plan model through Ollama (DECISION_MODEL=ollama:d3:2b); also needs the Ollama app from https://ollama.com
+ollama>=0.3
+
+# A second, slower and more accurate OCR engine (OCR_ENGINES=rapid,paddle); about 30 s per 1080p image on a CPU
+paddleocr
+paddlepaddle

@@ -1,7 +1,0 @@
-ultralytics
-numpy
-opencv-python-headless
-rapidocr
-onnxruntime
-paddleocr
-paddlepaddle

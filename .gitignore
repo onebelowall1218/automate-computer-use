@@ -1,8 +1,11 @@
 env/
 __pycache__/
-docs/
+app/docs/handover_*.md
+app/docs/demo.md
 logs/runs/
 evals/results/
 .env
 .vscode/
 temp/
+app/perception/weights/
+*.pt

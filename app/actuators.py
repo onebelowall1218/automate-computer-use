@@ -3,7 +3,7 @@ import logging
 import os
 
 from app import motion, pointer
-from app.config import load_env
+from app.config import highlight_ms, load_env
 from app.overlay import get_overlay
 from app.pointer import PointerError
 
@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 
 WHEEL_NOTCHES = 3
 SCREEN = (-32768, -32768, 32767, 32767)
+POINT_HALF = 28  # half the side of the box shown around a clicked point that has no element box
 
 
 class Actuator(ABC):
@@ -18,7 +19,7 @@ class Actuator(ABC):
 
     can_point = False  # whether it can click an arbitrary screen point
 
-    def click_at(self, x, y, hwnd, label):
+    def click_at(self, x, y, hwnd, label, box=None):
         raise PointerError("clicking a screen point needs the pointer actuator")
 
     def drag_at(self, start, end, hwnd, label):
@@ -67,10 +68,11 @@ class PointerActuator(Actuator):
     def close(self):
         self.overlay.hide()
 
-    def click_at(self, x, y, hwnd, label):
+    def click_at(self, x, y, hwnd, label, box=None):
         pointer.bring_to_front(hwnd)
         self.notify("cursor", x=x, y=y, label=label)
         self.overlay.move_to(x, y)
+        self._flash(box or (x - POINT_HALF, y - POINT_HALF, x + POINT_HALF, y + POINT_HALF))
         self.overlay.pulse()
         pointer.click(x, y, hwnd)
 
@@ -78,6 +80,7 @@ class PointerActuator(Actuator):
         pointer.bring_to_front(hwnd)
         self.notify("cursor", x=start[0], y=start[1], label=label)
         self.overlay.move_to(*start)
+        self._flash((min(start[0], end[0]), min(start[1], end[1]), max(start[0], end[0]), max(start[1], end[1])))
         pointer.drag(start, end, hwnd)
         self.overlay.move_to(*end)
 
@@ -91,7 +94,14 @@ class PointerActuator(Actuator):
             raise PointerError("the control is not visible on screen")
         self.notify("cursor", x=point[0], y=point[1], label=control.name or control.automation_id or control.control_type)
         self.overlay.move_to(*point)
+        self._flash(motion.intersect(control.rectangle, rect) or control.rectangle)
         return point
+
+    def _flash(self, box):
+        """Outline what is about to be acted on, when highlighting is on (HIGHLIGHT_MS or demo mode)."""
+        milliseconds = highlight_ms()
+        if milliseconds:
+            self.overlay.highlight(box, milliseconds)
 
     def _click(self, primitive, context):
         point = self._aim(context)

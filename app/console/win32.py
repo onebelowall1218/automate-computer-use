@@ -1,5 +1,7 @@
 import ctypes
 
+from app.config import demo_mode
+
 user32 = ctypes.windll.user32
 
 GWL_EXSTYLE = -20
@@ -17,7 +19,8 @@ def make_unobtrusive(root):
     hwnd = window_handle(root)
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
-    user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+    if not demo_mode():
+        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
 
 
 def foreground_window():
